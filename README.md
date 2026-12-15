@@ -7,87 +7,100 @@
 ![Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)
 
-Riptheca is a Windows app that saves video and audio from **YouTube** and **YouTube Music** straight from your browser. Right-click a link or a page, pick a quality or a format — Riptheca downloads it, files it into a tidy media library, and for music writes tags and covers. Everything happens on your computer: no account, no cloud, nothing sent anywhere.
+Riptheca saves video and audio from **YouTube** and **YouTube Music** with a single right-click in your browser. It is a thin Windows shell that orchestrates the tools you already trust — `yt-dlp`, `ffmpeg`/`ffprobe`, `node.js` and `ytmusicapi`.
+
+## Why it exists
+
+I wanted a one-click way to download an entire YouTube Music artist page into a neatly organized library. Everything else grew from that.
+
+## How it works
+
+1. **Right-click.** The browser extension posts to the local server (`127.0.0.1:5000`) with the page you are on, the link you clicked and the download mode you picked (video quality or audio format).
+2. **Resolve.** Riptheca works out what the link is and builds the download job.
+3. **Download and file.** `yt-dlp` fetches the files through `ffmpeg`/`ffprobe`, then Riptheca post-processes them: renames the files, sorts them into folders, writes tags and saves covers.
+
+```text
+Browser ──▶ Riptheca (127.0.0.1:5000) ──▶ yt-dlp · ffmpeg · node · ytmusicapi
+            │
+            ▼
+            <Artist>/<Albums|Singles & EP>/<Year> - <Album>/01 - Track.mp3
+```
 
 ![Riptheca window](screenshot.png)
 
 ## Highlights
 
-- **One right-click.** Video, a single track, an album, a playlist or an artist's whole catalog — from the browser context menu.
-- **A library, not a downloads folder.** Music is filed as `Artist / Albums / 2021 - Album / 01 - Track.mp3`, with one `cover.png` per release.
-- **Music players understand the files.** Artist, album, year and track number tags, optional sort tags, embedded covers — mp3 and opus.
-- **Parallel by default.** 12 downloads at once with a live progress panel and `F3` pause/resume.
-- **Does not give up.** Transient YouTube errors are retried automatically; failed tracks are remembered and offered again on the next launch.
-- **Private.** Local only, no sign-in needed, all work done on your machine.
-- **One file.** A portable `Riptheca.exe`, no installer, settings stored next to it.
+- **One right-click.** A video, a single track, an album, a playlist or a whole artist catalog — straight from the browser context menu.
+- **Whole catalogs.** On a YouTube Music artist page Riptheca resolves every album and single and queues them all in one go — not just the link you right-clicked.
+- **A real library.** Music is filed as `Artist / Albums / 2021 - Album / 01 - Track.mp3`, with one `cover.png` per release.
+- **Quality, your way.** Pick a ceiling (`BESTp`…`144p`) and rank formats by compression, bitrate or FPS; video is remuxed to `mkv`, `mp4` or `webm`.
+- **Tunable naming.** Prefix video names with the release date (`2021.08.10 - Video.mkv`), strip `(Official Video)` / `[Remastered]` from music titles, fold Unicode.
+- **Player-friendly files.** ID3/Opus tags, artist sort tags, embedded covers (mp3/opus), 1:1 cover crop, embedded video chapters.
+- **30 settings in a text file.** `config.cfg` next to the exe is plain `key=value` you edit by hand; `extend_config=true` unlocks 31 more (timeouts, caches, pools, pauses).
+- **Built for real YouTube.** 12 parallel downloads, adjustable on the fly with `F4`/`F5`, adaptive fragment budget, automatic retries on `403`/`429`/timeouts, cookies from your browser or a `cookies.txt`, and a queue that survives restarts and offers resume.
+- **Private & portable.** Runs locally, no account, no cloud, no telemetry: a single `Riptheca.exe` with settings, logs and cache files kept right next to it.
 
 ## Requirements
 
 - **Windows 10 or 11.**
-- **Firefox** — you start downloads through it.
-- **Internet** — on the first launch the program downloads the required components itself.
+- **Firefox** (recommended) for starting downloads from the browser.
+- **Internet access** on first launch so Riptheca can download its helper tools.
 
-A Chrome build of the extension is bundled, but it is not tested — use it at your own risk.
+A Chrome version of the extension is included, but it is untested and best treated as experimental.
 
 ## First launch
 
-1. Put the `Riptheca.exe` file in a convenient folder, for example `C:\Riptheca`.
-2. Double-click it. On the first launch Riptheca offers to download the working components — confirm and wait. This happens once.
-3. When `Components ready.` appears, the program accepts downloads: a log on top, a progress panel below with colored counters (`queued / active / finished / failed / total`).
+1. Put `Riptheca.exe` in a dedicated folder, such as `C:\Riptheca`.
+2. Double-click it. On first launch, Riptheca asks to download its required components; confirm and wait a moment.
+3. Once `Components ready.` appears, it is ready for downloads, showing a log at the top and a progress panel below (`queued / active / finished / failed / total`).
 
-Next to the program an `extensions/` folder (the browser extension) and a `config.cfg` file (settings) appear automatically.
+On first run, Riptheca also creates an `extensions/` folder for the browser add-on and a `config.cfg` file for settings.
 
-**Upgrading from the previous name.** Replace the old exe with `Riptheca.exe` in the same folder: `config.cfg`, `bin/` and the downloaded library stay valid. Delete the old `extensions/` folder next to the exe and load the extension again from the new one — the add-on id is now `riptheca@local`. Do not keep the old exe in a second folder: the two builds do not see each other, and the second one cannot bind port 5000.
+**Keyboard shortcuts in the Riptheca window:**
 
-**Keys in the Riptheca window:**
+- `F2` — open the download folder.
+- `F3` — pause or resume.
+- `F4` / `F5` — lower or raise the concurrent download limit.
+- `F10` — safe quit: lets active downloads finish and saves unfinished ones for next time (press again to exit right away).
+- `Ctrl+C` — quit immediately.
 
-- `F2` — open the download folder (`F2 Open Folder`).
-- `F3` — pause and resume; the window title changes to `Riptheca - Paused`.
-- `F4` / `F5` — decrease or increase simultaneous downloads.
-- `F10` — safe quit: current downloads finish, unfinished ones are offered on the next launch. A second press exits immediately.
-- `Ctrl+C` — immediate exit.
-
-Only one copy can run at a time. A second launch exits silently with code `0` and brings the running window to the foreground.
-
-## Install the browser extension
+## Installing the browser extension
 
 ### Firefox
 
 1. Open `about:debugging#/runtime/this-firefox`.
 2. Click **Load Temporary Add-on…**.
-3. Select `manifest.json` inside the `extensions/firefox/` folder next to `Riptheca.exe`.
+3. Pick `manifest.json` inside `extensions/firefox/` next to `Riptheca.exe`.
 
-The extension stays active until Firefox restarts. A permanent installation needs a signed extension, which is not included.
+Temporary add-ons stay loaded until Firefox restarts. Permanent installation requires a signed extension, which is not provided.
 
-### Chrome (not tested)
+### Chrome (untested)
 
-Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked** and select the `extensions/chrome/` folder.
+Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and select `extensions/chrome/`.
 
 ## How to use
 
 ### Video
 
-Right-click a video link or page → **Riptheca** → **Video** → pick a quality (from `BESTp` to `144p`). The file is saved in that resolution.
+Right-click a video link or page → **Riptheca** → pick **Video (Compression)**, **Video (Bitrate)** or **Video (FPS)** → choose a quality ceiling (`BESTp` for the best available, down to `144p`). The three Video entries set how yt-dlp ranks formats inside that ceiling: Compression keeps its default ranking, Bitrate prefers the highest bitrate, FPS prefers the highest frame rate when one exists. The quality is a ceiling, not an exact height — if the chosen one is not available, yt-dlp takes the next best below it.
 
 ### Music: track, album, playlist
 
 Right-click → **Riptheca** → **Audio** → `mp3` or `opus`.
 
-- A single track link downloads one track.
-- An album or playlist link downloads everything in it.
+- A track link queues that single song.
+- An album or playlist link queues every item in it.
 
-### An artist's whole catalog
+### Full artist catalog
 
-1. Open the artist page on YouTube Music, for example `music.youtube.com/@artist`.
+1. Open the artist page on YouTube Music (for example, `music.youtube.com/@artist`).
 2. Right-click anywhere → **Riptheca** → **Audio** → `mp3` or `opus`.
 
-Riptheca collects all albums and singles of the artist and queues them.
-
-The extension works only while Riptheca is running. If the program is not running, nothing is downloaded.
+Riptheca gathers the artist's albums and singles and queues them for download.
 
 ## Where files are saved
 
-The library root is the `download_folder` setting (default `~/Downloads`, i.e. `C:\Users\<user>\Downloads`):
+By default, files go under `download_folder` (`~/Downloads`, typically `C:\Users\<user>\Downloads`):
 
 ```
 <download_folder>/
@@ -103,197 +116,188 @@ The library root is the `download_folder` setting (default `~/Downloads`, i.e. `
     02 - Video.mp4
 ```
 
-YouTube Music releases are filed by artist, then release type and year. Regular playlists get a folder named after the playlist. Single files land in the `download_folder` root. The cover is saved once per release.
+YouTube Music releases are grouped by artist, release type, and year. Regular playlists get their own folder, standalone files land directly in `download_folder`, and each release gets one `cover.png`.
 
 ## Settings
 
-Settings live in `config.cfg` next to `Riptheca.exe` as plain `key=value` lines — 30 keys meant for hand editing. The file is rewritten on save, so section headers are generated and your own comments are not kept. Edit it while Riptheca is stopped: some settings apply only after a restart.
+Settings live in `config.cfg` next to `Riptheca.exe` as 30 `key=value` entries designed for manual editing. Saving rewrites the file, so generated headers stay and custom comments are removed. Stop Riptheca before editing, as several options only take effect on restart.
 
-Booleans accept `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`), numbers may be fractional. Unknown keys are ignored with a warning in the log.
+Booleans accept `true`/`false` (as well as `1`/`0`, `yes`/`no`, and `on`/`off`), and numbers can be decimals. Unknown keys are skipped with a warning in the log.
 
-The keys below are listed in the same order as in the default `config.cfg`.
+Keys below follow the order in the default `config.cfg`.
 
 ### Paths and layout
 
-- **`download_folder`** — library root, default `~/Downloads`. Use `D:\Music` to keep music on another drive.
-- **`separate_formats`** — lay downloads out into `mp3/`, `opus/`, `video/` subfolders. Default `true`; `false` keeps the artist structure without the format folder.
-- **`overwrite`** — what to do when a file exists: `continue` resumes from the break point (default), `overwrite` replaces it, `no_overwrite` keeps both and adds a `_1`, `_2` suffix.
+- **`download_folder`** — base folder for downloads (default `~/Downloads`). Set something like `D:\Music` to separate your library.
+- **`separate_formats`** — sort files into `mp3/`, `opus/`, and `video/` folders (default `true`). Set to `false` to keep the artist layout without format folders.
+- **`overwrite`** — behavior for existing files: `continue` resumes partial downloads (default), `overwrite` replaces them, and `no_overwrite` saves a new copy with `_1`, `_2`, and so on.
 
 ### Video
 
-- **`video_remux`** — container for video: `mkv` (default), `mp4`, `webm`.
+- **`video_remux`** — output container for videos: `mkv` (default), `mp4`, or `webm`.
 
 ### Names and metadata
 
-- **`filenames_include_release_date`** — add the release date at the start of video file names (`2021.08.10 - Video.mkv`). Default `false`; regular YouTube only.
-- **`filenames_clean_music_titles`** — strip service suffixes like `(Official Video)` or `[Remastered]` from track names (YouTube Music music videos). Default `true`.
-- **`filenames_sanitize`** — full file-name cleanup: forbidden characters `< > : / \ | ? *` become visually similar ones, quotes and spaces are normalized, the name is trimmed to 200 characters. Default `true`; `false` only replaces forbidden characters with `_`.
-- **`filenames_force_unicode`** — bring on-disk names to a single Unicode form. Default `true`.
-- **`filenames_article_to_end`** — move a leading `The` to the end of the artist folder (`The Sheepdogs` → `Sheep, The`). Default `false`; only the artist folder changes, folders already on disk are not renamed.
-- **`embed_metadata`** — write artist, album, year and track number into audio. Default `true`.
-- **`embed_featured_artists`** — `false` (default) keeps the primary artist in the `ARTIST` tag; `true` writes every featured artist.
-- **`embed_sort_tags`** — add sort tags so players list `The Sheepdogs` under S: `TSOP`/`TSO2` in mp3, `ARTISTSORT`/`ALBUMARTISTSORT` in opus. Default `false`; the visible artist tag does not change.
-- **`embed_thumbnail_mp3`** — embed the cover into mp3. Default `true`; with `false` the cover is not downloaded at all.
-- **`embed_thumbnail_opus`** — embed the cover into opus. Default `false`, because some players do not read opus covers.
-- **`embed_chapters`** — embed chapters into video. Default `true`.
-- **`crop_thumbnail`** — crop covers to a 1:1 square. Default `true`; albums, singles, EPs and `music.youtube.com` links are always cropped.
+- **`filenames_include_release_date`** — prefix video filenames with the release date (`2021.08.10 - Video.mkv`, default `false`; regular YouTube only). Comes handy for podcasts, streams, news and stuff.
+- **`filenames_clean_music_titles`** — remove extras like `(Official Video)` or `[Remastered]` from YouTube Music video titles (default `true`).
+- **`filenames_sanitize`** — normalize filenames by swapping `< > : / \ | ? *` for similar characters, tidying quotes and spaces, and capping length at 200 characters (default `true`). `false` only replaces forbidden characters with `_`.
+- **`filenames_force_unicode`** — normalize filenames to a consistent Unicode form (default `true`).
+- **`filenames_article_to_end`** — move a leading `The` to the end of the artist folder name (`The Sheepdogs` → `Sheepdogs, The`, default `false`). Existing folders on disk are not renamed.
+- **`embed_metadata`** — write artist, album, year, and track numbers into audio files (default `true`).
+- **`embed_featured_artists`** — keep only the primary artist in `ARTIST` (`false`, default) or include featured artists (`true`).
+- **`embed_sort_tags`** — write sort tags (`TSOP`/`TSO2` for MP3, `ARTISTSORT`/`ALBUMARTISTSORT` for Opus) so players file `The Sheepdogs` under S without changing the visible artist name (default `false`).
+- **`embed_thumbnail_mp3`** — embed cover art in MP3 files (default `true`); turning it off skips cover downloads.
+- **`embed_thumbnail_opus`** — embed cover art in Opus files (default `false`, since some players might not work with such files).
+- **`embed_chapters`** — include chapters in video files (default `true`).
+- **`crop_thumbnail`** — crop covers to 1:1 (default `true`). This option comes in handy when you download audio files from YouTube Video pages, where thumbnails are in 16:9 ratio. YouTube Music links are always cropped.
 
 ### YouTube access
 
-Use these when YouTube asks to sign in (`requires cookies`, `not a bot`):
+Helpful when YouTube asks you to sign in or prove you are not a bot:
 
-- **`ytdlp_cookies_source`** — `""` (default, no cookies), `browser` or `file`.
-- **`ytdlp_cookies_browser`** — browser to take cookies from: `firefox`, `chrome`, `edge`… Default empty; with `browser` and no name cookies are not picked up.
-- **`ytdlp_cookies_file`** — path to `cookies.txt` when the source is `file`. Default empty.
-- **`youtube_client`** — client used for resolving links and as a fallback. Default `default`.
-- **`youtube_audio_client`** — client for audio downloads. Default `default`; empty means `youtube_client`.
-- **`youtube_video_client`** — client for video downloads. Default `default`; empty means `youtube_client`.
-
-Do not set `web_embedded` (HLS only, fragments often answer `403`) or `visionos` (skipped when cookies are used); Riptheca warns about both when loading the config. If YouTube starts returning `403` or an empty format list, another set such as `android`, `ios` or `tv` can help — this is a workaround, not a fix.
+- **`ytdlp_cookies_source`** — cookie source: `""` (default), `browser`, or `file`.
+- **`ytdlp_cookies_browser`** — browser name to pull cookies from (`firefox`, `chrome`, `edge`, and so on; blank by default).
+- **`ytdlp_cookies_file`** — path to `cookies.txt` when using `file`.
+- **`youtube_client`** — default client profile for resolving links and falling back (`default`).
+- **`youtube_audio_client`** — client profile for audio downloads (`default`; blank falls back to `youtube_client`).
+- **`youtube_video_client`** — client profile for video downloads (`default`; blank falls back to `youtube_client`).
 
 ### Speed and concurrency
 
-- **`max_concurrent_downloads`** — files downloaded at once, one global limit for the whole app. Integer `1`–`16`, default `12`; change it live with `F4`/`F5`. Values above `12` gave fewer tracks per minute on tested machines; with `403`/`429` lower it to `8`–`10`.
-- **`fragment_budget`** — total video connections, default `36` (`3`–`48`). Fragments per video are computed at start: `clamp(1, fragment_budget / active downloads, max_fragments_per_file)`.
-- **`max_fragments_per_file`** — ceiling of fragments per video, default `8` (`1`–`16`). Above `16` requests concentrate on one video and rate limits become likely.
-- **`playlist_max_tracks`** — cap for dynamic mixes (`list=RD...`), default `50`. `0` or a negative value removes the limit. Regular playlists and albums are not limited.
+- **`max_concurrent_downloads`** — global limit on simultaneous downloads (`1`–`16`, default `12`; adjustable live with `F4`/`F5`). Higher values can slow throughput, and `8`–`10` often helps with `403`/`429` responses.
+- **`fragment_budget`** — shared connection budget across active video downloads (`3`–`48`, default `36`). Per-file fragments are derived from this budget and `max_fragments_per_file`.
+- **`max_fragments_per_file`** — max parallel fragments per video (`1`–`16`, default `8`). Pushing past `16` risks rate limits.
+- **`playlist_max_tracks`** — track cap for dynamic mixes (`list=RD...`, default `50`). Use `0` or a negative value for no cap; regular playlists and albums are unaffected.
 
-Audio is always downloaded as a single stream: fragmentation gives no speed gain on audio but raises the ban risk.
+Audio always downloads as a single stream to avoid extra rate-limit risk.
 
 ### Updates and components
 
-- **`ytdlp_check_for_updates`** — check for yt-dlp updates at startup. Default `true`.
-- **`ytdlp_last_check`** — service timestamp of the last check, filled automatically.
+- **`ytdlp_check_for_updates`** — check for `yt-dlp` updates at startup (default `true`).
+- **`ytdlp_last_check`** — internal timestamp of the last update check.
 
 ### Logs and console
 
-- **`extend_config`** — enable `config_extended.cfg` with advanced settings. Default `false`.
-- **`debug`** — verbose logging. Default `false`; enable only for diagnostics.
+- **`extend_config`** — create and use `config_extended.cfg` for tuning options (default `false`).
+- **`debug`** — write extra diagnostic logs (default `false`).
 
 ## Advanced settings (`config_extended.cfg`)
 
-Everything that is rarely needed — pauses, retries, cache lifetimes, internal pool sizes — is not in `config.cfg`. Set `extend_config=true` and a `config_extended.cfg` with 31 keys appears next to it; `riptheca.log` confirms with `extended config: active, N overrides`.
+Less common tuning knobs (timeouts, pauses, retries, cache lifetimes) live in `config_extended.cfg`. Enable `extend_config=true` to generate it next to `config.cfg` (31 keys).
 
-With `extend_config=false` the file is not read even if it exists, and the startup panel shows `config_extended.cfg: found but extend_config=false; file ignored`. To reset, set `extend_config=false` or delete the file.
+When `extend_config=false`, the file is ignored even if present, and startup notes that it was skipped. Disable the flag or delete the file to reset.
 
-The keys below are listed in the same order as in the generated `config_extended.cfg`.
+Keys below follow the generated `config_extended.cfg` order.
 
 ### Names and metadata
 
-- **`cache_thumbnail`** — reuse already downloaded covers instead of fetching them again. Default `true`.
+- **`cache_thumbnail`** — reuse cached covers instead of re-downloading them (default `true`).
 
 ### YouTube access
 
-- **`geo_bypass`** — try to bypass regional restrictions. Default `true`.
-- **`ytmusic_auth`** — `none` (default, anonymous access) or `file` (saved auth file). `browser` is reset to `none` with a warning.
-- **`ytmusic_auth_file`** — path to the auth file when `ytmusic_auth=file`. Default empty, which falls back to anonymous access.
+- **`geo_bypass`** — attempt to bypass regional blocks (default `true`).
+- **`ytmusic_auth`** — `none` (default) or `file`. `browser` resets to `none` with a warning.
+- **`ytmusic_auth_file`** — path to your auth file when `ytmusic_auth=file`.
 
 ### Speed and concurrency
 
-- **`resolve_concurrency`** — albums of a catalog resolved in parallel. Default `4` (`1`–`16`).
-- **`max_concurrent_resolves`** — links and catalogs resolved in parallel. Default `2` (`1`–`8`).
-- **`group_window`** — releases downloaded in one pass. Default `2` (`1`–`4`).
+- **`resolve_concurrency`** — parallel album lookups inside a catalog (`1`–`16`, default `4`).
+- **`max_concurrent_resolves`** — parallel link or catalog resolutions (`1`–`8`, default `2`).
+- **`group_window`** — releases processed together in one pass (`1`–`4`, default `2`).
 
 ### Pauses and retries
 
-- **`download_stall_timeout`** — seconds without progress before the process is treated as hung. Default `120`; `0` disables the watchdog. Separate fixed windows apply to startup (60 s until the first line) and postprocessing (900 s); there is no limit for the whole download.
-- **`sleep_requests`** — pause between requests, seconds. Default `0.5`.
-- **`min_sleep_interval`** / **`max_sleep_interval`** — range of a random pause between downloads, seconds. Defaults `1` and `5`; if the minimum exceeds the maximum, the minimum is used.
-- **`album_sleep_interval`** — pause between albums of an artist catalog, seconds. Default `3`; negative values count as `0`.
-- **`retry_403_attempts`** — retries of a track after `403` or a timeout. Default `2` (`0`–`5`).
-- **`retry_403_sleep_seconds`** — pause before such a retry, seconds. Default `8.0` (`0`–`60`).
-- **`retry_failed_pass`** — retry failed tracks at the end of a batch. Default `true`.
-- **`retry_failed_attempts`** — how many such passes. Default `1` (`0`–`3`); always `0` when `retry_failed_pass=false`.
-- **`extractor_retries`** — retries of information extraction. Default `5`.
-- **`retry_sleep`** — pause between download retries, seconds. Default `5`.
-- **`resolve_timeout`** — timeout for resolving a link or catalog, seconds. Default `120`; must be positive.
+- **`download_stall_timeout`** — seconds of inactivity before a download is treated as stalled (default `120`; `0` disables it). Startup (60 s) and postprocessing (900 s) have separate timers.
+- **`sleep_requests`** — delay between requests in seconds (default `0.5`).
+- **`min_sleep_interval`** / **`max_sleep_interval`** — random delay range between downloads in seconds (defaults `1` and `5`; if the min exceeds the max, the min wins).
+- **`album_sleep_interval`** — pause between albums in a catalog, in seconds (default `3`; negatives count as `0`).
+- **`retry_403_attempts`** — extra retries after `403` or timeout (`0`–`5`, default `2`).
+- **`retry_403_sleep_seconds`** — wait time before a `403`/timeout retry (`0`–`60`, default `8.0`).
+- **`retry_failed_pass`** — retry failed items at the end of a batch (default `true`).
+- **`retry_failed_attempts`** — number of end-of-batch retry passes (`0`–`3`, default `1`; `0` when `retry_failed_pass=false`).
+- **`extractor_retries`** — metadata extraction retries (default `5`).
+- **`retry_sleep`** — delay between download retries in seconds (default `5`).
+- **`resolve_timeout`** — timeout in seconds for resolving a link or catalog (default `120`, must be positive).
 
 ### Cache and catalog
 
-- **`cache_ttl_minutes`** — in-memory cache lifetime, minutes. Default `60`; `0` disables the in-memory cache (the disk cache remains).
-- **`cache_catalog_ttl_hours`** — disk catalog cache lifetime, hours. Default `24`.
-- **`cache_albums_ttl_days`** — disk album cache lifetime, days. Default `7`.
-- **`ytmusic_http_timeout`** — timeout of network requests to YouTube Music, seconds. Default `10`; non-positive values fall back to `10`.
-- **`catalog_max_pages`** — page limit of an artist catalog. Default `20`; non-positive values fall back to `20`.
+- **`cache_ttl_minutes`** — in-memory cache lifetime in minutes (default `60`; `0` disables memory caching while keeping disk cache).
+- **`cache_catalog_ttl_hours`** — disk catalog cache lifetime in hours (default `24`).
+- **`cache_albums_ttl_days`** — disk album cache lifetime in days (default `7`).
+- **`ytmusic_http_timeout`** — YouTube Music request timeout in seconds (default `10`).
+- **`catalog_max_pages`** — maximum catalog pages to scan (default `20`).
 
 ### Updates and components
 
-- **`update_interval_hours`** — interval between update checks, hours. Default `24`.
-- **`download_retry_attempts`** — retries when downloading components. Default `3` (`1`–`5`).
-- **`download_retry_sleep_seconds`** — pause between such retries, seconds. Default `2.0` (`0`–`60`).
-- **`component_checksum_timeout`** — integrity check timeout for downloaded components, seconds. Default `30` (`1`–`300`).
+- **`update_interval_hours`** — hours between update checks (default `24`).
+- **`download_retry_attempts`** — retries when fetching components (`1`–`5`, default `3`).
+- **`download_retry_sleep_seconds`** — pause between component download retries (`0`–`60`, default `2.0`).
+- **`component_checksum_timeout`** — timeout in seconds for verifying component checksums (`1`–`300`, default `30`).
 
 ### Logs and console
 
-- **`console_quick_edit`** — mouse text selection in the console window. Default `false`: accidental selection would otherwise "freeze" the download.
-- **`clean_logs_on_start`** — truncate logs on every start. Default `true`; rotated copies `*.1`…`*.3` are kept.
+- **`console_quick_edit`** — allow mouse selection in the console window (default `false`, since accidental selection can pause downloads).
+- **`clean_logs_on_start`** — clear active logs on startup while keeping rotated copies `*.1`–`*.3` (default `true`).
 
 ### Service state
 
-- **`task_ttl_minutes`** — how long finished tasks stay in memory, minutes. Default `60`; negative values count as `0`.
+- **`task_ttl_minutes`** — minutes to keep completed tasks in memory (default `60`; negatives count as `0`).
 
 ## Logs
 
-Three log files are created next to `Riptheca.exe`:
+Riptheca writes three log files next to `Riptheca.exe`:
 
-- **`riptheca.log`** — all events.
-- **`riptheca_console.log`** — what is shown in the Riptheca window.
-- **`yt-dlp.log`** — detailed downloader output, the first file to open for `403`/`429` problems.
+- **`riptheca.log`** — full event log.
+- **`riptheca_console.log`** — output shown in the app window.
+- **`yt-dlp.log`** — detailed downloader log (the best place to check first for `403`/`429` issues).
 
-With `clean_logs_on_start=true` current logs are truncated on every start; at about 1 MB rotation keeps `*.1`…`*.3`. For more detail enable `debug=true`.
+With `clean_logs_on_start=true`, active logs reset on launch and rotate around 1 MB (`*.1`–`*.3`). Turn on `debug=true` when troubleshooting.
 
-## If something goes wrong
+## Troubleshooting
 
-Riptheca retries transient errors by itself: `403`, `429` and timeouts are attempted 2 more times with an 8-second pause. At the end of a batch it lists failed tracks and asks `Retry N failed items? [Enter = Retry / Esc = Not now]` — `Esc` keeps them in `retry_candidates.json` for the next launch. On startup it first offers to retry the previous failures, then to resume an unfinished session; `Esc` deletes the corresponding file irrevocably. Deterministic errors, such as a corrupted source that cannot be converted, are not retried automatically and go straight into the failure queue. Delete `retry_candidates.json` to reset the queue completely.
+Riptheca handles brief hiccups on its own: `403` errors, `429` responses, and timeouts get extra tries with a pause. When a batch finishes, it lists failures and asks `Retry N failed items? [Enter = Retry / Esc = Not now]` — pressing `Esc` keeps them in `retry_candidates.json` for later. On startup, it checks past failures first, then unfinished sessions (pressing `Esc` permanently removes the saved state). Permanent failures, like a broken stream that cannot be converted, go straight to the failure list. Delete `retry_candidates.json` to clear the retry queue.
 
-| Symptom | What to do |
+| Symptom | What to try |
 |---|---|
-| The extension does nothing | Riptheca may not be running. Open `http://127.0.0.1:5000/test` — it should return `{"status":"ok"}`. |
-| The program "does not start a second time" | One copy is already running: the second launch exits with code `0` and raises the existing window. |
-| Stuck on "Preparing components…" | Components could not be downloaded. Check the internet, then install them manually (see below). |
-| `requires cookies` / `not a bot` | Set `ytdlp_cookies_source=browser` and `ytdlp_cookies_browser` to the browser where you are signed in. |
-| Occasional `403` / `429` / timeout | Normal; Riptheca retries. If it repeats, configure cookies or lower `max_concurrent_downloads`. |
-| Mass `403` on fragments | Lower `fragment_budget` step by step (`36` → `24` → `12`), `max_fragments_per_file` to `4`, then `max_concurrent_downloads` to `8`. |
-| `429 Too Many Requests` | Raise pauses: `sleep_requests=1.5`, `album_sleep_interval=10`; lower slots to `6`; wait 15–30 minutes — the limit is per account/IP. |
-| `requested format is not available` / `Only images are available` | Try cookies, the other audio format (`mp3` ↔ `opus`), lower video quality, or `youtube_client=android`. Not retried automatically. |
-| `audio conversion failed` / "Conversion failed!" | The track is corrupted on the YouTube side. Take another format, quality or source. |
-| `JS runtime failed` or an empty format list | `node.exe` must be present in `bin/`; the network must reach `npm`/CDN. |
-| The window seems frozen | You probably selected text with the mouse. Keep `console_quick_edit=false`. |
-| Downloads abort by timeout | Raise `download_stall_timeout` to `300`, lower `fragment_budget` and `max_concurrent_downloads`. |
-| Nothing helps | Enable `debug=true`, repeat the problematic track, open `yt-dlp.log` before the next launch truncates it. |
+| Extension does nothing | Make sure Riptheca is running. `http://127.0.0.1:5000/test` should return `{"status":"ok"}`. |
+| Won't open a second window | Expected: a second launch exits with code `0` and focuses the running window. |
+| Stuck on "Preparing components…" | Check your connection, or install the tools manually (below). |
+| `requires cookies` / `not a bot` | Set `ytdlp_cookies_source=browser` and `ytdlp_cookies_browser` to the browser where you're signed in. |
+| Occasional `403` / `429` / timeout | Usually normal; if it keeps happening, add cookies or lower `max_concurrent_downloads`. |
+| Widespread `403` on fragments | Step down `fragment_budget` (`36` → `24` → `12`), set `max_fragments_per_file` to `4`, then lower `max_concurrent_downloads` to `8`. |
+| `429 Too Many Requests` | Increase pauses (`sleep_requests=1.5`, `album_sleep_interval=10`), drop concurrency to `6`, and wait 15–30 minutes. |
+| `requested format is not available` / `Only images are available` | Try cookies, switch between `mp3` and `opus`, lower video quality, or test `youtube_client=android`. |
+| `audio conversion failed` / "Conversion failed!" | Likely a bad source stream on YouTube; try another format, quality, or source. |
+| `JS runtime failed` or empty formats | Confirm `node.exe` is in `bin/` and can reach `npm`/CDN. |
+| Window looks frozen | You may have selected text in the console; keep `console_quick_edit=false`. |
+| Downloads time out | Raise `download_stall_timeout` to `300` and lower `fragment_budget` and `max_concurrent_downloads`. |
+| Still stuck | Set `debug=true`, reproduce the issue, and grab `yt-dlp.log` before the next launch clears it. |
 
 ## Manual component installation
 
-If the automatic download fails, place the components yourself in the `bin/` folder next to `Riptheca.exe`:
+If automatic downloads fail, drop these files into `bin/` next to `Riptheca.exe`:
 
 - **yt-dlp.exe** — https://github.com/yt-dlp/yt-dlp/releases/latest
-- **ffmpeg.exe** and **ffprobe.exe** — https://www.gyan.dev/ffmpeg/builds/ (the `bin` folder of `ffmpeg-release-essentials.zip`)
+- **ffmpeg.exe** and **ffprobe.exe** — https://www.gyan.dev/ffmpeg/builds/ (`bin/` inside `ffmpeg-release-essentials.zip`)
 - **node.exe** — https://nodejs.org/ (portable ZIP)
 
 ## Updating ytmusicapi
 
-`ytmusicapi` is the one Python dependency that tracks YouTube Music's internal format. It is
-bundled with the code, not downloaded at runtime: `infra/updater.py` refreshes only the binaries
-in `bin/` (`yt-dlp`, `ffmpeg`/`ffprobe`, `node`).
+`ytmusicapi` is bundled in the app rather than downloaded with the binaries in `bin/` (`yt-dlp`, `ffmpeg`/`ffprobe`, `node`).
 
-- **Run from source**: change the pin in `requirements.txt` and run `setup_venv.bat` (or
-  `.venv\Scripts\python.exe -m pip install -U ytmusicapi`), then restart `main.py`.
-- **Built exe**: the package is compiled into `Riptheca.exe` by `Riptheca.spec`
-  (`collect_data_files` + `collect_submodules`), so an update needs a full rebuild: change the
-  pin, run `setup_venv.bat`, then `build_exe.bat` — or push a new tag and let the release
-  workflow build it.
+- **From source**: update the pin in `requirements.txt`, run `setup_venv.bat` (or `.venv\Scripts\python.exe -m pip install -U ytmusicapi`), and restart `main.py`.
+- **EXE build**: `Riptheca.spec` packages `ytmusicapi` into `Riptheca.exe`, so update `requirements.txt`, run `setup_venv.bat`, and rebuild with `build_exe.bat` (or push a release tag).
 
-**Risk zone.** The code calls ytmusicapi's private `_send_request` helper (see
-`resolvers/ytmusic_client.py`). A minor upstream release can change that private API without
-notice, so every bump must be checked with `pytest tests/resolvers/` and the full `pytest tests/`.
-That is why the version is pinned (`ytmusicapi==1.12.4`) instead of left as a range.
+**Compatibility note.** Riptheca calls ytmusicapi's private `_send_request` helper in `resolvers/ytmusic_client.py`, which minor updates can break. Always verify bumps with `pytest tests/resolvers/` and `pytest tests/`, which is why the version is pinned (`ytmusicapi==1.12.4`).
 
-## Run from source
+## Running from source
 
-- `setup_venv.bat` — creates `.venv` if missing, upgrades pip, installs or updates everything from
-  `requirements.txt`, and prints the installed versions.
-- `.venv\Scripts\python.exe main.py` — starts Riptheca on `127.0.0.1:5000`; the first run downloads
-  `yt-dlp`, `ffmpeg`/`ffprobe` and `node` into `bin/`.
-- `.venv\Scripts\python.exe -m pytest tests/ -q` — the full suite (unit + integration, no network,
-  no real binaries).
-- `build_exe.bat` — builds `dist\Riptheca.exe` with PyInstaller from `Riptheca.spec`.
+- `setup_venv.bat` — creates `.venv` if needed, upgrades `pip`, installs/updates dependencies from `requirements.txt`, and prints versions.
+- `.venv\Scripts\python.exe main.py` — starts the app on `127.0.0.1:5000` (first run downloads helper binaries into `bin/`).
+- `.venv\Scripts\python.exe -m pytest tests/ -q` — runs the test suite without network calls or real binaries.
+- `build_exe.bat` — builds `dist\Riptheca.exe` via PyInstaller and `Riptheca.spec`.
+
+## Disclaimer
+
+- The code was written by an AI assistant.
+- Product scope, interface layout, and design decisions were set and reviewed by a human.
