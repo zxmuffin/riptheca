@@ -1,0 +1,66 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Virtual environment
+.venv/
+venv/
+env/
+.python-version
+
+# Project-specific
+*.bak
+*.log
+
+# Runtime artifacts created next to the exe
+config.cfg
+config_extended.cfg
+bin/
+*.orig
+*.rej
+
+# Secrets (никогда не коммитим)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+secrets.*
+credentials.*
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.history/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Build artifacts
+build/
+dist/
+site/
+
+# Node (если появится JS-тулинг)
+node_modules/
+npm-debug.log*

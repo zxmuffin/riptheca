@@ -1,0 +1,6 @@
+# Binary assets: git must not normalise EOL inside them.
+*.ico binary
+*.png binary
+
+# Windows batch files keep CRLF so cmd.exe never sees a bare LF.
+*.bat text eol=crlf
