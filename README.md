@@ -86,7 +86,11 @@ Right-click a video link or page → **Riptheca** → pick **Video (Compression)
 
 ### Music: track, album, playlist
 
-Right-click → **Riptheca** → **Audio** → `mp3` or `opus`.
+**!!! IMPORTANT NOTE !!!**
+YouTube Music replaces the context menu.
+In this scenario you need to use SHIFT + Right-click combination in order to access the standard browser context menu.
+
+SHIFT + Right-click → **Riptheca** → **Audio** → `mp3` or `opus`.
 
 - A track link queues that single song.
 - An album or playlist link queues every item in it.
@@ -94,7 +98,7 @@ Right-click → **Riptheca** → **Audio** → `mp3` or `opus`.
 ### Full artist catalog
 
 1. Open the artist page on YouTube Music (for example, `music.youtube.com/@artist`).
-2. Right-click anywhere → **Riptheca** → **Audio** → `mp3` or `opus`.
+2. SHIFT + Right-click anywhere → **Riptheca** → **Audio** → `mp3` or `opus`.
 
 Riptheca gathers the artist's albums and singles and queues them for download.
 
