@@ -359,8 +359,14 @@ def test_main_single_instance_false(wired, monkeypatch):
 
 def test_main_missing_components(wired):
     wired["updater"].ensure_components.return_value = False
+    wired["updater"].last_failure_message = (
+        "Failed to download ffmpeg+ffprobe.\n"
+        "Place ffmpeg.exe, ffprobe.exe into bin/ manually."
+    )
     assert main_module.main() == 1
     wired["show_error_message"].assert_called()
+    text = wired["show_error_message"].call_args[0][0]
+    assert "ffmpeg+ffprobe" in text
     wired["RipthecaServer"].assert_not_called()
 
 

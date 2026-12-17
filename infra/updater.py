@@ -49,6 +49,19 @@ _DEFAULT_SETUP_HEADER = (
     f"{APP_NAME} v{APP_VERSION} | Preparing components…"
 )
 
+# ffmpeg sources: every entry resolves the latest build at runtime
+# (release alias or GitHub `latest` release), never a pinned tag.
+FFMPEG_ESSENTIALS_URL = (
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+)
+FFMPEG_GYAND_RELEASE_API = (
+    "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"
+)
+FFMPEG_BTBN_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/"
+    "ffmpeg-master-latest-win64-gpl.zip"
+)
+
 
 
 
@@ -104,11 +117,13 @@ class Updater:
         self.config = config
         self._version_cache: str | None = None
         self._screen: SetupScreen | None = None
+        self.last_failure_message = ""
 
     # -- public API -------------------------------------------------
     def ensure_components(self, header: str | None = None) -> bool:
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_stale_staging()
+        self.last_failure_message = ""
         missing: list[str] = []
         if not (self.bin_dir / binary_name("yt-dlp")).exists():
             missing.append("yt-dlp")
@@ -128,25 +143,29 @@ class Updater:
             missing,
             header=header or _DEFAULT_SETUP_HEADER,
         )
+        failures: list[tuple[str, str]] = []
         try:
             with self._screen, ThreadPoolExecutor(
                 max_workers=len(missing),
                 thread_name_prefix="component",
             ) as pool:
-                pending = [
-                    pool.submit(self._install_component, name)
+                futures = {
+                    pool.submit(self._install_component, name): name
                     for name in missing
-                ]
-                for future in as_completed(pending):
-                    future.result()
-        except Exception as exc:  # noqa: BLE001
-            self.console.print(
-                f"Component installation failed: {exc}",
-                style=theme.LOG_LEVEL_STYLES.get("error", "red"),
-            )
-            return False
+                }
+                for future in as_completed(futures):
+                    name = futures[future]
+                    try:
+                        future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append((name, str(exc)))
+        except Exception as exc:  # noqa: BLE001 - screen/pool failure
+            failures.append((", ".join(missing), str(exc)))
         finally:
             self._screen = None
+        if failures:
+            self._report_failures(failures)
+            return False
         return True
 
     def _install_component(self, component: str) -> None:
@@ -165,6 +184,39 @@ class Updater:
             self._install_node()
         if screen is not None:
             screen.set_phase(component, FINISHED)
+
+    def _report_failures(self, failures: list[tuple[str, str]]) -> None:
+        """Print an actionable per-component failure report."""
+        error_style = theme.LOG_LEVEL_STYLES.get("error", "red")
+        lines: list[str] = []
+        for name, reason in failures:
+            self.console.print(
+                f"Failed to download {name}: {reason}",
+                style=error_style,
+            )
+            hint = self._manual_install_hint(name)
+            self.console.print(hint, style=theme.TEXT_DIM_STYLE)
+            lines.append(f"Failed to download {name}.\n{hint}")
+        self.last_failure_message = "\n".join(lines)
+
+    def _manual_install_hint(self, component: str) -> str:
+        """Tell the user which files to drop into bin/ manually."""
+        files = {
+            "yt-dlp": [binary_name("yt-dlp")],
+            "ffmpeg+ffprobe": [
+                binary_name("ffmpeg"),
+                binary_name("ffprobe"),
+            ],
+            "node.js": [binary_name("node")],
+        }.get(component, [])
+        if files:
+            target = f"Place {', '.join(files)} into"
+        else:
+            target = "Place the required files into"
+        return (
+            f"{target} {self.bin_dir.resolve()} manually "
+            f"and restart {APP_NAME}."
+        )
 
     def check_ytdlp_update(self) -> bool:
         if self.config is not None and not self.config.get(
@@ -431,23 +483,87 @@ class Updater:
                 "ffmpeg auto-install is supported on Windows only; "
                 "place ffmpeg and ffprobe into bin/ manually"
             )
-        zip_path = self.bin_dir / "_ffmpeg.zip"
-        self._download_with_retry(
-            "https://www.gyan.dev/ffmpeg/builds/"
-            "ffmpeg-release-essentials.zip",
-            zip_path,
-            label="ffmpeg+ffprobe",
+        errors: list[str] = []
+        for name, resolve in self._ffmpeg_sources():
+            zip_path = self.bin_dir / "_ffmpeg.zip"
+            try:
+                self._download_with_retry(
+                    resolve(), zip_path, label="ffmpeg+ffprobe"
+                )
+                self._extract_ffmpeg_zip(zip_path)
+                return
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{name}: {exc}")
+                logger.warning(
+                    "ffmpeg+ffprobe source %s failed: %s", name, exc
+                )
+            finally:
+                zip_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "all sources failed (" + "; ".join(errors) + ")"
         )
+
+    def _ffmpeg_sources(
+        self,
+    ) -> list[tuple[str, Callable[[], str]]]:
+        """Return the ordered ffmpeg mirror chain (latest at runtime)."""
+        return [
+            ("gyan.dev", lambda: FFMPEG_ESSENTIALS_URL),
+            (
+                "github GyanD/codexffmpeg",
+                self._resolve_gyand_ffmpeg_url,
+            ),
+            ("github BtbN/FFmpeg-Builds", lambda: FFMPEG_BTBN_URL),
+        ]
+
+    @staticmethod
+    def _resolve_gyand_ffmpeg_url() -> str:
+        """Resolve the newest essentials zip on the GyanD GitHub mirror."""
+        req = urllib.request.Request(
+            FFMPEG_GYAND_RELEASE_API,
+            headers={"User-Agent": "Riptheca/3.0"},
+        )
+        with urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+        for asset in data.get("assets", []):
+            name = str(asset.get("name", ""))
+            url = asset.get("browser_download_url", "")
+            if (
+                name.startswith("ffmpeg-")
+                and name.endswith("-essentials_build.zip")
+                and url
+            ):
+                return str(url)
+        raise RuntimeError("no essentials zip in GyanD latest release")
+
+    def _extract_ffmpeg_zip(self, zip_path: Path) -> None:
+        """Stage both binaries, require both, then replace atomically."""
+        wanted = {
+            f"bin/{binary_name('ffmpeg')}": binary_name("ffmpeg"),
+            f"bin/{binary_name('ffprobe')}": binary_name("ffprobe"),
+        }
+        staged: dict[str, Path] = {}
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 for info in zf.infolist():
-                    if info.filename.endswith(
-                        "bin/ffmpeg.exe"
-                    ) or info.filename.endswith("bin/ffprobe.exe"):
-                        out = Path(info.filename).name
-                        (self.bin_dir / out).write_bytes(zf.read(info))
+                    for suffix, out_name in wanted.items():
+                        if info.filename.endswith(suffix):
+                            tmp = self.bin_dir / (
+                                f".{out_name}."
+                                f"{uuid.uuid4().hex[:8]}.tmp"
+                            )
+                            tmp.write_bytes(zf.read(info))
+                            staged[out_name] = tmp
+            missing = sorted(set(wanted.values()) - set(staged))
+            if missing:
+                raise RuntimeError(
+                    "archive is missing " + ", ".join(missing)
+                )
+            for out_name, tmp in staged.items():
+                self._atomic_replace(tmp, self.bin_dir / out_name)
         finally:
-            zip_path.unlink(missing_ok=True)
+            for tmp in staged.values():
+                tmp.unlink(missing_ok=True)
 
     def _install_node(self) -> None:
         if sys.platform != "win32":

@@ -23,7 +23,8 @@
 - The thumbnail cache is fixed at `.cache/thumbnails` (relative to cwd after `os.chdir`); the `thumbnail_cache_dir` key was removed, the only override is `cache_dir=` for tests (B-15).
 
 ## Dependencies and environment
-- Install: `pip install -r requirements.txt`.
+- Environment: `setup_venv.bat` creates `.venv` and installs/updates the dependencies from `requirements.txt`.
+- Install: `pip install -r requirements.txt` (`ytmusicapi==1.12.4` pinned, `pyinstaller>=6.0` included).
 - Run: `python main.py` — composition root; raises Flask on `127.0.0.1:5000`.
 - Tests: `pytest tests/ -v` (all), `pytest tests/integration/ -v` (integration only).
 - Runtime artifacts (`config.cfg`, `config_extended.cfg`, `bin/`, `.cache/`, `*.log`) are in `.gitignore` and untracked in git (files remain on disk locally); `bin/` is filled by [`infra/updater.py`](infra/updater.py:1).

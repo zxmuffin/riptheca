@@ -806,3 +806,134 @@ def test_download_file_reports_progress_to_screen(tmp_path, monkeypatch):
         ("advance", "data", len(b"payload")),
         ("phase", "data", "installing"),
     ]
+
+
+# -- ffmpeg fallback chain -----------------------------------------
+def _ffmpeg_zip_bytes(names: list[str]) -> bytes:
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name in names:
+            zf.writestr(name, b"MZ")
+    return buf.getvalue()
+
+
+def _two_sources():
+    return [
+        ("primary", lambda: "http://primary"),
+        ("mirror", lambda: "http://mirror"),
+    ]
+
+
+def test_install_ffmpeg_falls_back_to_next_source(
+    tmp_path, monkeypatch
+):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    payload = _ffmpeg_zip_bytes(
+        ["ffmpeg-9.1/bin/ffmpeg.bin", "ffmpeg-9.1/bin/ffprobe.bin"]
+    )
+    calls: list[str] = []
+
+    def _flaky(url, dest, label):
+        calls.append(url)
+        if url == "http://primary":
+            raise urllib.error.HTTPError("u", 503, "down", None, None)
+        Path(dest).write_bytes(payload)
+
+    monkeypatch.setattr(u, "_download_with_retry", _flaky)
+    monkeypatch.setattr(u, "_ffmpeg_sources", _two_sources)
+    u._install_ffmpeg()
+    assert calls == ["http://primary", "http://mirror"]
+    assert (u.bin_dir / "ffmpeg.bin").exists()
+    assert (u.bin_dir / "ffprobe.bin").exists()
+    assert not (u.bin_dir / "_ffmpeg.zip").exists()
+
+
+def test_install_ffmpeg_reports_all_sources_failed(
+    tmp_path, monkeypatch
+):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+
+    def _boom(url, dest, label):
+        raise urllib.error.HTTPError("u", 503, "down", None, None)
+
+    monkeypatch.setattr(u, "_download_with_retry", _boom)
+    monkeypatch.setattr(u, "_ffmpeg_sources", _two_sources)
+    with pytest.raises(RuntimeError, match="all sources failed") as exc:
+        u._install_ffmpeg()
+    assert "primary" in str(exc.value)
+    assert "mirror" in str(exc.value)
+
+
+def test_extract_ffmpeg_zip_requires_both_binaries(
+    tmp_path, monkeypatch
+):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = u.bin_dir / "_bad.zip"
+    zip_path.write_bytes(
+        _ffmpeg_zip_bytes(["ffmpeg-9.1/bin/ffmpeg.bin"])
+    )
+    with pytest.raises(RuntimeError, match="missing"):
+        u._extract_ffmpeg_zip(zip_path)
+    assert not (u.bin_dir / "ffmpeg.bin").exists()
+    assert not list(u.bin_dir.glob("*.tmp"))
+
+
+def test_resolve_gyand_ffmpeg_url_picks_essentials_asset(monkeypatch):
+    import json
+
+    payload = {
+        "tag_name": "9.1",
+        "assets": [
+            {
+                "name": "ffmpeg-9.1-essentials_build.7z",
+                "browser_download_url": "http://7z",
+            },
+            {
+                "name": "ffmpeg-9.1-essentials_build.zip",
+                "browser_download_url": "http://zip",
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        updater,
+        "urlopen",
+        lambda req, timeout=None: _FakeResponse(
+            json.dumps(payload).encode()
+        ),
+    )
+    assert Updater._resolve_gyand_ffmpeg_url() == "http://zip"
+
+
+def test_ensure_components_failure_prints_manual_hint(
+    tmp_path, monkeypatch
+):
+    _patch_binary_names(monkeypatch)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    console = Console(file=io.StringIO(), width=200)
+    u = Updater(
+        bin_dir=str(bin_dir),
+        console=console,
+        confirm=lambda prompt: True,
+    )
+
+    def _fail(*args, **kwargs):
+        raise RuntimeError("all sources failed (gyan.dev: 503)")
+
+    monkeypatch.setattr(u, "_install_component", _fail)
+    assert u.ensure_components() is False
+    out = console.file.getvalue()
+    assert "Failed to download ffmpeg+ffprobe" in out
+    assert "Place ffmpeg.bin, ffprobe.bin into" in out
+    assert "manually" in out
+    assert "ffmpeg+ffprobe" in u.last_failure_message

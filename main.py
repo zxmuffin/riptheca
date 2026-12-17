@@ -262,8 +262,10 @@ def main() -> int:
     )
     if not updater.ensure_components(header=setup_header):
         logger.error("Missing required components, exiting.")
+        detail = getattr(updater, "last_failure_message", "")
         show_error_message(
-            "Failed to prepare required components.", "Startup error"
+            detail or "Failed to prepare required components.",
+            "Startup error",
         )
         return 1
 
