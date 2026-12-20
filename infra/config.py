@@ -61,10 +61,12 @@ DEFAULTS: Dict[str, Any] = {
     "min_sleep_interval": 1,
     "max_sleep_interval": 5,
     "album_sleep_interval": 3,
-    "extractor_retries": 5,
+    "extractor_retries": 2,
     "fragment_budget": 36,
     "max_fragments_per_file": 8,
     "max_concurrent_downloads": 12,
+    # read by YTDLPDownloader._downloads_per_hour (0 = off)
+    "max_downloads_per_hour": 1250,
     # read by RipthecaServer._resolve_pool_size (resolve lane)
     "max_concurrent_resolves": 2,
     # releases downloaded in one gate pass (server/task_runner.py)
@@ -77,8 +79,8 @@ DEFAULTS: Dict[str, Any] = {
     "cache_catalog_ttl_hours": 24,
     "cache_albums_ttl_days": 7,
     "ytmusic_http_timeout": 10,
-    "retry_403_attempts": 2,
-    "retry_failed_attempts": 1,
+    "retry_403_attempts": 1,
+    "retry_failed_attempts": 0,
     "download_retry_attempts": 3,
     "component_checksum_timeout": 30,
     # read by get_artist_catalog (continuation-loop gate)
@@ -131,6 +133,7 @@ SCHEMA: tuple[tuple[str, tuple[str, ...]], ...] = (
             "geo_bypass",
             "ytmusic_auth",
             "ytmusic_auth_file",
+            "max_downloads_per_hour",
         ),
     ),
     (

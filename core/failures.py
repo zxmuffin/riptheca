@@ -11,6 +11,7 @@ class FailureCategory(str, Enum):
     BOT = "bot"
     HTTP_403 = "http403"
     HTTP_429 = "http429"
+    RATE_LIMIT = "rate_limit"
     TIMEOUT = "timeout"
     FORMAT_UNAVAILABLE = "format_unavailable"
     CONVERSION = "conversion"

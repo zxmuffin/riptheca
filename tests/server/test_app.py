@@ -2670,6 +2670,38 @@ def test_collect_startup_retry_clears_prompt_on_exception(tmp_path):
 
 
 # ----------------------------------------- batch-level retry prompt
+def test_maybe_notify_all_done_defers_prompt_when_rate_limited(tmp_path):
+    path = tmp_path / "retry_candidates.json"
+    server = _make_server(retry_path=path)
+    server.progress = Mock()
+    server.progress.ask_yn.return_value = True
+    server.downloader = Mock()
+    server.downloader.is_rate_limited.return_value = True
+    job, err = _failed_job()
+    server._save_retry_candidates([(job, err)])
+    task = server.tasks.create("u", "audio", "mp3")
+    server.tasks.mark_completed(task.id)
+
+    server._maybe_notify_all_done()
+
+    server.progress.ask_yn.assert_not_called()
+    server._executor.submit.assert_not_called()
+    assert path.exists()
+    logged = [
+        call.args[1]
+        for call in server.progress.log.call_args_list
+        if len(call.args) >= 2
+    ]
+    assert any("YouTube rate limit" in str(m) for m in logged)
+
+
+def test_rate_limit_category_is_non_retryable():
+    from core.failures import FailureCategory
+    from server.task_runner import _NON_RETRYABLE
+
+    assert FailureCategory.RATE_LIMIT in _NON_RETRYABLE
+
+
 def test_maybe_notify_all_done_prompts_on_batch_failures(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(retry_path=path)

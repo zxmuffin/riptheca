@@ -19,6 +19,7 @@ from core.models import (
     ReleaseType,
     VideoQuality,
 )
+from downloader.pacing import RateLimitError
 from downloader.ytdlp_downloader import (
     DownloadGate,
     YTDLPDownloader,
@@ -143,7 +144,8 @@ def test_common_args_audio_defaults(mocker):
         "--newline", "--remote-components",
         "ejs:npm", "--geo-bypass", "--sleep-requests", "0.2",
         "--sleep-interval", "1", "--max-sleep-interval", "2",
-        "--extractor-retries", "5", "--retry-sleep", "5",
+        "--extractor-retries", "2", "--retry-sleep", "5",
+        "--cache-dir", "--retries", "3",
     ]:
         assert flag in args
     assert "-N" not in args
@@ -168,6 +170,15 @@ def test_common_args_limits_fragment_retries(mocker):
     mocker.patch.object(downloader, "_node_available", return_value=False)
     args = downloader._common_args(make_audio_job())
     assert args[args.index("--fragment-retries") + 1] == "3"
+
+
+def test_common_args_caches_player_js(mocker):
+    config = make_config(mocker)
+    downloader = YTDLPDownloader(config=config)
+    mocker.patch.object(downloader, "_node_available", return_value=False)
+    args = downloader._common_args(make_audio_job())
+    cache_dir = args[args.index("--cache-dir") + 1]
+    assert cache_dir.replace("\\", "/").endswith(".cache/ytdlp")
 
 
 def test_common_args_js_runtime_when_node_exists(mocker):
@@ -2036,3 +2047,124 @@ def test_download_group_resilient_skips_drained_jobs(mocker):
     )
     assert paths == []
     assert failures == []
+
+
+# ------------------------------------------------- rate-limit guard
+RATE_LIMIT_STDERR = (
+    "ERROR: [youtube] x: Video unavailable. This content isn't "
+    "available, try again later. Your account has been rate-limited "
+    "by YouTube for up to an hour."
+)
+
+
+def test_classify_error_rate_limit_is_typed():
+    downloader = YTDLPDownloader()
+    exc = downloader._classify_error(
+        RATE_LIMIT_STDERR.lower(), RATE_LIMIT_STDERR, 1, "u"
+    )
+    assert isinstance(exc, RateLimitError)
+    assert exc.category is FailureCategory.RATE_LIMIT
+    assert downloader._sleep_escalated is True
+    assert downloader.is_rate_limited() is True
+
+
+def test_classify_error_rate_limit_beats_timeout():
+    downloader = YTDLPDownloader()
+    stderr = "error: read timed out\nrate-limited by youtube"
+    exc = downloader._classify_error(stderr, stderr, 1, "u")
+    assert isinstance(exc, RateLimitError)
+
+
+def test_classify_error_rate_limit_phrase_pair():
+    downloader = YTDLPDownloader()
+    stderr = (
+        "error: video unavailable. this content isn't available, "
+        "try again later"
+    )
+    exc = downloader._classify_error(stderr, stderr, 1, "u")
+    assert isinstance(exc, RateLimitError)
+
+
+def test_rate_limit_cooldown_ladder_clamps():
+    downloader = YTDLPDownloader()
+    now = time.time()
+    deadlines = [downloader._note_rate_limit() for _ in range(4)]
+    assert deadlines[0] == pytest.approx(now + 1200, abs=5)
+    assert deadlines[1] == pytest.approx(now + 2400, abs=5)
+    assert deadlines[2] == pytest.approx(now + 3600, abs=5)
+    assert deadlines[3] == pytest.approx(now + 3600, abs=5)
+
+
+def test_download_gate_budget_blocks_after_burst():
+    gate = DownloadGate(4)
+    gate._pacing.set_budget(6)
+    stop = threading.Event()
+    gate.acquire(stop)
+    done = threading.Event()
+
+    def worker():
+        try:
+            gate.acquire(stop)
+        except _CancelledError:
+            return
+        done.set()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert not done.wait(0.3)
+    finally:
+        stop.set()
+        gate.release()
+        thread.join(1.0)
+
+
+def test_download_gate_budget_zero_disables():
+    gate = DownloadGate(2)
+    gate._pacing.set_budget(0)
+    stop = threading.Event()
+    gate.acquire(stop)
+    gate.acquire(stop)
+    assert gate.in_use() == 2
+
+
+def test_rate_limit_hit_blocks_with_budget_disabled(mocker):
+    downloader = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=0)
+    )
+    downloader._note_rate_limit()
+    assert downloader.is_rate_limited() is True
+
+
+def test_downloads_per_hour_default_and_override(mocker):
+    assert YTDLPDownloader()._downloads_per_hour() == 1250
+    config = make_config(mocker, max_downloads_per_hour=0)
+    assert YTDLPDownloader(config=config)._downloads_per_hour() == 0
+
+
+def test_successful_download_resets_rate_limit_ladder(mocker, tmp_path):
+    patch_tmp(mocker, files_content="/x.mp3\n")
+    patch_popen(mocker, [], returncode=0)
+    downloader = YTDLPDownloader()
+    downloader._rate_limit_hits = 2
+    downloader.download(
+        make_audio_job(output_dir=str(tmp_path)),
+        make_reporter(mocker),
+    )
+    assert downloader._rate_limit_hits == 0
+
+
+def test_pacing_state_survives_restart(mocker, tmp_path):
+    path = tmp_path / "pacing_state.json"
+    first = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=3600),
+        pacing_path=str(path),
+    )
+    first._note_rate_limit()
+    assert path.exists()
+    second = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=3600),
+        pacing_path=str(path),
+    )
+    assert second.is_rate_limited() is True
+    assert second._pacing.tokens() < 1.0

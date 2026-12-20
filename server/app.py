@@ -50,6 +50,7 @@ _CATEGORY_LABELS = {
     FailureCategory.BOT: "requires cookies",
     FailureCategory.HTTP_403: "HTTP 403",
     FailureCategory.HTTP_429: "HTTP 429",
+    FailureCategory.RATE_LIMIT: "rate limit",
     FailureCategory.TIMEOUT: "timeout",
     FailureCategory.FORMAT_UNAVAILABLE: "format not available",
     FailureCategory.CONVERSION: "conversion failed",
@@ -337,6 +338,15 @@ class RipthecaServer:
             return
         snapshot = self._failure_snapshot_from_json()
         failed_total = len(snapshot)
+        probe = getattr(self.downloader, "is_rate_limited", None)
+        if snapshot and callable(probe) and probe():
+            self.progress.log(
+                "warning",
+                f"{self._pluralize(len(snapshot), 'failed item', 'failed items')}"
+                " kept in retry_candidates.json: YouTube rate limit",
+            )
+            self._log_final_batch_complete(failed_total)
+            return
         if snapshot:
             accepted = self._prompt_retry(snapshot)
             if accepted:

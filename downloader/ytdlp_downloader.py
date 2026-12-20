@@ -28,6 +28,13 @@ from core.naming import (
     format_date,
     titles_differ,
 )
+from downloader.pacing import (
+    COOLDOWN_LADDER,
+    PacingBudget,
+    RateLimitError,
+    load_state,
+    save_state,
+)
 from infra import ytdlp_cli
 from infra.binaries import binary_name
 from infra.config import (
@@ -291,12 +298,19 @@ class DownloadGate:
     only then admits new ones. DRAINING is reserved for Safe Quit.
     """
 
-    def __init__(self, limit: int = 4) -> None:
+    def __init__(
+        self,
+        limit: int = 4,
+        pacing: Optional[PacingBudget] = None,
+    ) -> None:
         self._limit = self._clamp(limit)
         self._in_use = 0
         self._paused = False
         self._draining = False
         self._condition = threading.Condition()
+        # Hourly download budget and rate-limit cooldown; a bare
+        # PacingBudget() has no budget and no cooldown (unbounded).
+        self._pacing = pacing if pacing is not None else PacingBudget()
 
     @staticmethod
     def _clamp(value: int) -> int:
@@ -361,6 +375,7 @@ class DownloadGate:
                 if (
                     not self._paused
                     and self._in_use < self._limit
+                    and self._pacing.allow()
                 ):
                     self._in_use += 1
                     return
@@ -388,6 +403,7 @@ class YTDLPDownloader(IDownloader):
         bin_dir: str = "bin",
         config: Optional[IConfig] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
+        pacing_path: Optional[str] = None,
     ) -> None:
         self.bin_dir = Path(bin_dir).resolve()
         self.ytdlp_path = str(self.bin_dir / binary_name("yt-dlp"))
@@ -398,8 +414,18 @@ class YTDLPDownloader(IDownloader):
         self._active_procs: set[subprocess.Popen] = set()
         # Written in stop() and read in _download_once, always under _proc_lock.
         self._stopping = False
+        self._pacing = PacingBudget()
+        self._pacing.set_budget(self._downloads_per_hour())
+        # Persistence is opt-in (main.py passes the path); None keeps
+        # the budget in memory only.
+        self._pacing_path = Path(pacing_path) if pacing_path else None
+        self._restore_pacing_state()
+        self._rate_limit_hits = 0
+        self._rate_limit_announced = False
+        self._state_lock = threading.Lock()
         self._gate = DownloadGate(
-            self._max_concurrent_downloads()
+            self._max_concurrent_downloads(),
+            pacing=self._pacing,
         )
         # Audio runs a short pacing profile until a 403/429 shows up.
         self._sleep_escalated = False
@@ -448,6 +474,88 @@ class YTDLPDownloader(IDownloader):
 
     def is_draining(self) -> bool:
         return self._gate.is_draining()
+
+    def is_rate_limited(self) -> bool:
+        """True while a YouTube rate-limit cooldown blocks new starts."""
+        return self._pacing.is_blocked()
+
+    def _downloads_per_hour(self) -> int:
+        """Hourly download budget; 0 disables the proactive gate."""
+        return read_int(
+            self.config,
+            "max_downloads_per_hour",
+            int(DEFAULTS["max_downloads_per_hour"]),
+            minimum=0,
+        )
+
+    def _restore_pacing_state(self) -> None:
+        """Seed the bucket and the cooldown from the previous session."""
+        if self._pacing_path is None:
+            return
+        state = load_state(self._pacing_path)
+        if state is not None:
+            self._pacing.restore(*state)
+
+    def _save_pacing_state(self) -> None:
+        if self._pacing_path is None:
+            return
+        save_state(
+            self._pacing_path,
+            self._pacing.tokens(),
+            self._pacing.block_until(),
+        )
+
+    def _note_rate_limit(self) -> float:
+        """Open the breaker: drain the budget, raise the cooldown ladder."""
+        with self._state_lock:
+            self._rate_limit_hits += 1
+            index = min(
+                self._rate_limit_hits, len(COOLDOWN_LADDER)
+            ) - 1
+            cooldown = COOLDOWN_LADDER[index]
+        deadline = self._pacing.rate_limit_hit(cooldown)
+        self._save_pacing_state()
+        logger.warning(
+            "YouTube rate limit hit; downloads paused until %s",
+            time.strftime("%H:%M", time.localtime(deadline)),
+        )
+        return deadline
+
+    def _announce_rate_limit(
+        self, progress_reporter: IProgressReporter
+    ) -> None:
+        with self._state_lock:
+            if self._rate_limit_announced:
+                return
+            self._rate_limit_announced = True
+        until = self._pacing.block_until()
+        progress_reporter.log(
+            "warning",
+            "YouTube rate limit - pausing downloads until "
+            f"{time.strftime('%H:%M', time.localtime(until))}",
+        )
+
+    def _announce_resume(
+        self, progress_reporter: IProgressReporter
+    ) -> None:
+        """Emit one info line when a job passes an expired cooldown."""
+        with self._state_lock:
+            if not self._rate_limit_announced:
+                return
+            if self._pacing.is_blocked():
+                return
+            self._rate_limit_announced = False
+        progress_reporter.log("info", "Rate limit pause over - resuming")
+
+    @staticmethod
+    def _is_rate_limit_text(stderr_lower: str) -> bool:
+        """YouTube announces the account rate limit with this wording."""
+        if "rate-limited" in stderr_lower:
+            return True
+        return (
+            "content isn" in stderr_lower
+            and "try again later" in stderr_lower
+        )
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen) -> None:
@@ -500,6 +608,9 @@ class YTDLPDownloader(IDownloader):
                 except (_CancelledError, _DrainedError):
                     outcome = "cancelled"
                     raise
+                except RateLimitError:
+                    self._announce_rate_limit(progress_reporter)
+                    raise
                 except _RetryableDownloadError as exc:
                     if attempt < attempts:
                         logger.warning(
@@ -513,6 +624,7 @@ class YTDLPDownloader(IDownloader):
                         continue
                     raise
                 outcome = "done"
+                self._rate_limit_hits = 0
                 return result
             raise RuntimeError("unreachable")
         finally:
@@ -559,6 +671,7 @@ class YTDLPDownloader(IDownloader):
         recent_lines = deque(maxlen=_RECENT_LINES_MAXLEN)
         try:
             with self._gate.slot(self._stop_event):
+                self._announce_resume(progress_reporter)
                 args = (
                     [self.ytdlp_path]
                     + self._common_args(job)
@@ -754,6 +867,12 @@ class YTDLPDownloader(IDownloader):
                 returncode,
                 FailureCategory.HTTP_429,
             )
+        if self._is_rate_limit_text(stderr_lower):
+            self._sleep_escalated = True
+            self._note_rate_limit()
+            return RateLimitError(
+                f"yt-dlp rate limit for {url}: {last_line}"
+            )
         if "timed out" in stderr_lower or "timeout" in stderr_lower:
             return _RetryableDownloadError(
                 f"yt-dlp timeout for {url}",
@@ -937,6 +1056,12 @@ class YTDLPDownloader(IDownloader):
         # trail explaining an empty format list; keeping them costs
         # nothing because they only reach the yt-dlp log file.
         args: List[str] = ["--newline"]
+        # Keep yt-dlp's own cache (player JS, EJS solver) between runs:
+        # without it the player script is re-downloaded for every track.
+        args += ["--cache-dir", str(Path.cwd() / ".cache" / "ytdlp")]
+        # CDN retries: yt-dlp defaults to 10, which turns one dead
+        # googlevideo edge into ten requests and ten ERROR lines.
+        args += ["--retries", "3"]
         # One 403-heavy manifest used to spin 10 retries per fragment,
         # stretching Safe Quit waits into minutes.
         args += ["--fragment-retries", "3"]
@@ -951,7 +1076,11 @@ class YTDLPDownloader(IDownloader):
             args += self._sleep_args(job)
             args += [
                 "--extractor-retries",
-                str(self.config.get("extractor_retries", 5)),
+                str(
+                    self.config.get(
+                        "extractor_retries", DEFAULTS["extractor_retries"]
+                    )
+                ),
                 "--retry-sleep",
                 str(self.config.get("retry_sleep", 5)),
             ]

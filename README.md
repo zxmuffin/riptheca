@@ -36,7 +36,7 @@ Browser ──▶ Riptheca (127.0.0.1:5000) ──▶ yt-dlp · ffmpeg · node �
 - **Quality, your way.** Pick a ceiling (`BESTp`…`144p`) and rank formats by compression, bitrate or FPS; video is remuxed to `mkv`, `mp4` or `webm`.
 - **Tunable naming.** Prefix video names with the release date (`2021.08.10 - Video.mkv`), strip `(Official Video)` / `[Remastered]` from music titles, fold Unicode.
 - **Player-friendly files.** ID3/Opus tags, artist sort tags, embedded covers (mp3/opus), 1:1 cover crop, embedded video chapters.
-- **30 settings in a text file.** `config.cfg` next to the exe is plain `key=value` you edit by hand; `extend_config=true` unlocks 31 more (timeouts, caches, pools, pauses).
+- **31 settings in a text file.** `config.cfg` next to the exe is plain `key=value` you edit by hand; `extend_config=true` unlocks 31 more (timeouts, caches, pools, pauses).
 - **Built for real YouTube.** 12 parallel downloads, adjustable on the fly with `F4`/`F5`, adaptive fragment budget, automatic retries on `403`/`429`/timeouts, cookies from your browser or a `cookies.txt`, and a queue that survives restarts and offers resume.
 - **Private & portable.** Runs locally, no account, no cloud, no telemetry: a single `Riptheca.exe` with settings, logs and cache files kept right next to it.
 
@@ -124,7 +124,7 @@ YouTube Music releases are grouped by artist, release type, and year. Regular pl
 
 ## Settings
 
-Settings live in `config.cfg` next to `Riptheca.exe` as 30 `key=value` entries designed for manual editing. Saving rewrites the file, so generated headers stay and custom comments are removed. Stop Riptheca before editing, as several options only take effect on restart.
+Settings live in `config.cfg` next to `Riptheca.exe` as 31 `key=value` entries designed for manual editing. Saving rewrites the file, so generated headers stay and custom comments are removed. Stop Riptheca before editing, as several options only take effect on restart.
 
 Booleans accept `true`/`false` (as well as `1`/`0`, `yes`/`no`, and `on`/`off`), and numbers can be decimals. Unknown keys are skipped with a warning in the log.
 
@@ -165,6 +165,7 @@ Helpful when YouTube asks you to sign in or prove you are not a bot:
 - **`youtube_client`** — default client profile for resolving links and falling back (`default`).
 - **`youtube_audio_client`** — client profile for audio downloads (`default`; blank falls back to `youtube_client`).
 - **`youtube_video_client`** — client profile for video downloads (`default`; blank falls back to `youtube_client`).
+- **`max_downloads_per_hour`** — hourly download budget (default `1250`; `0` turns the budget off). Paces the queue so a long artist run does not trip YouTube's request-rate limit; each start counts, retries included.
 
 ### Speed and concurrency
 
@@ -215,11 +216,11 @@ Keys below follow the generated `config_extended.cfg` order.
 - **`sleep_requests`** — delay between requests in seconds (default `0.5`).
 - **`min_sleep_interval`** / **`max_sleep_interval`** — random delay range between downloads in seconds (defaults `1` and `5`; if the min exceeds the max, the min wins).
 - **`album_sleep_interval`** — pause between albums in a catalog, in seconds (default `3`; negatives count as `0`).
-- **`retry_403_attempts`** — extra retries after `403` or timeout (`0`–`5`, default `2`).
+- **`retry_403_attempts`** — extra retries after `403`, `429`, or timeout (`0`–`5`, default `1`).
 - **`retry_403_sleep_seconds`** — wait time before a `403`/timeout retry (`0`–`60`, default `8.0`).
 - **`retry_failed_pass`** — retry failed items at the end of a batch (default `true`).
-- **`retry_failed_attempts`** — number of end-of-batch retry passes (`0`–`3`, default `1`; `0` when `retry_failed_pass=false`).
-- **`extractor_retries`** — metadata extraction retries (default `5`).
+- **`retry_failed_attempts`** — number of end-of-batch retry passes (`0`–`3`, default `0`; `0` when `retry_failed_pass=false`).
+- **`extractor_retries`** — metadata extraction retries (default `2`).
 - **`retry_sleep`** — delay between download retries in seconds (default `5`).
 - **`resolve_timeout`** — timeout in seconds for resolving a link or catalog (default `120`, must be positive).
 

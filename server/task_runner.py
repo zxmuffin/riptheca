@@ -32,6 +32,7 @@ _NON_RETRYABLE = frozenset(
         FailureCategory.FORMAT_UNAVAILABLE,
         FailureCategory.POSTPROCESS,
         FailureCategory.JS_RUNTIME,
+        FailureCategory.RATE_LIMIT,
     }
 )
 

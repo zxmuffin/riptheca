@@ -22,7 +22,7 @@ def _make_manager(tmp_path: Path, content: str | None = None) -> ConfigManager:
 
 
 def test_defaults_count_and_types():
-    assert len(DEFAULTS) == 61
+    assert len(DEFAULTS) == 62
     strings = sum(isinstance(v, str) for v in DEFAULTS.values())
     booleans = sum(isinstance(v, bool) for v in DEFAULTS.values())
     floats = sum(
@@ -31,9 +31,10 @@ def test_defaults_count_and_types():
     ints = sum(
         isinstance(v, int) and not isinstance(v, bool) for v in DEFAULTS.values()
     )
-    assert (strings, booleans, floats, ints) == (12, 21, 3, 25)
-    assert len(VISIBLE_KEYS) == 30
+    assert (strings, booleans, floats, ints) == (12, 21, 3, 26)
+    assert len(VISIBLE_KEYS) == 31
     assert len(EXTENDED_KEYS) == 31
+    assert DEFAULTS["max_downloads_per_hour"] == 1250
     assert DEFAULTS["embed_featured_artists"] is False
     assert DEFAULTS["filenames_article_to_end"] is False
     assert DEFAULTS["embed_sort_tags"] is False
@@ -235,9 +236,14 @@ def test_youtube_client_defaults():
 
 
 def test_retry_403_attempts_default():
-    assert DEFAULTS["retry_403_attempts"] == 2
+    assert DEFAULTS["retry_403_attempts"] == 1
     assert isinstance(DEFAULTS["retry_403_attempts"], int)
     assert ConfigManager._coerce("retry_403_attempts", "3") == 3
+
+
+def test_extractor_retries_default():
+    assert DEFAULTS["extractor_retries"] == 2
+    assert isinstance(DEFAULTS["extractor_retries"], int)
 
 
 def test_retry_403_sleep_seconds_default():
@@ -249,7 +255,7 @@ def test_retry_403_sleep_seconds_default():
 def test_retry_failed_defaults():
     assert DEFAULTS["retry_failed_pass"] is True
     assert isinstance(DEFAULTS["retry_failed_pass"], bool)
-    assert DEFAULTS["retry_failed_attempts"] == 1
+    assert DEFAULTS["retry_failed_attempts"] == 0
     assert isinstance(DEFAULTS["retry_failed_attempts"], int)
     assert ConfigManager._coerce("retry_failed_attempts", "2") == 2
 

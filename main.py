@@ -320,7 +320,11 @@ def main() -> int:
         ytdlp_resolver=ytdlp_resolver,
     )
     sorter = Sorter(config)
-    downloader = YTDLPDownloader(bin_dir=BIN_DIR, config=config)
+    downloader = YTDLPDownloader(
+        bin_dir=BIN_DIR,
+        config=config,
+        pacing_path=".cache/pacing_state.json",
+    )
     progress.set_concurrency_provider(downloader.concurrency)
 
     def toggle_pause() -> None:
