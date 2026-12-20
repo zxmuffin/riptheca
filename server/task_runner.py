@@ -347,6 +347,7 @@ class ReleaseTaskRunner:
                 "path": rel,
             }
         )
+        self.server._sync_f3_hint()
 
     def _reconcile_title(
         self, job, path: str
@@ -418,6 +419,8 @@ class ReleaseTaskRunner:
             )
         # Debounced persistence (P3): first failure flushes, bursts coalesce.
         self.server._record_failure(job, error, category)
+        if category is FailureCategory.RATE_LIMIT:
+            self.server._sync_f3_hint()
 
     def _run_retry_passes(
         self,

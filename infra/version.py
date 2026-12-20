@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "Riptheca"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 APP_BUILD_DATE = "2026-12-21"
 
 

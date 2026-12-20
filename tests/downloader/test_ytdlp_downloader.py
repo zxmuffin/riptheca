@@ -19,7 +19,7 @@ from core.models import (
     ReleaseType,
     VideoQuality,
 )
-from downloader.pacing import RateLimitError
+from downloader.pacing import PacingBudget, RateLimitError
 from downloader.ytdlp_downloader import (
     DownloadGate,
     YTDLPDownloader,
@@ -2168,3 +2168,81 @@ def test_pacing_state_survives_restart(mocker, tmp_path):
     )
     assert second.is_rate_limited() is True
     assert second._pacing.tokens() < 1.0
+
+
+# ------------------------------------------------- F3 probe
+def test_pacing_arm_probe_allows_one_start():
+    budget = PacingBudget()
+    budget.set_budget(3600)
+    budget.rate_limit_hit(60)
+    assert budget.is_blocked() is True
+    assert budget.arm_probe() is True
+    assert budget.allow() is True
+    assert budget.allow() is False
+
+
+def test_pacing_arm_probe_noop_when_not_blocked():
+    budget = PacingBudget()
+    budget.set_budget(3600)
+    assert budget.arm_probe() is False
+
+
+def test_pacing_clear_block_lifts_cooldown():
+    budget = PacingBudget()
+    # Bucket disabled: the cooldown is independent of the token
+    # bucket, and rate_limit_hit() leaves the bucket drained.
+    budget.set_budget(0)
+    budget.rate_limit_hit(60)
+    assert budget.is_blocked() is True
+    budget.clear_block()
+    assert budget.is_blocked() is False
+    assert budget.allow() is True
+
+
+def test_force_resume_arms_one_probe():
+    downloader = YTDLPDownloader()
+    assert downloader.force_resume() is False
+    downloader._note_rate_limit()
+    assert downloader.force_resume() is True
+    assert downloader.force_resume() is False
+    assert downloader._pacing.allow() is True
+    assert downloader._pacing.allow() is False
+
+
+def test_probe_failure_does_not_escalate_ladder():
+    downloader = YTDLPDownloader()
+    first = downloader._note_rate_limit()
+    probe = downloader._note_rate_limit(probe=True)
+    assert probe == pytest.approx(first, abs=5)
+    assert downloader._rate_limit_hits == 1
+
+
+def test_rate_limit_message_mentions_f3_try_now(mocker):
+    downloader = YTDLPDownloader()
+    reporter = make_reporter(mocker)
+    downloader._note_rate_limit()
+    downloader._announce_rate_limit(reporter)
+    text = reporter.log.call_args.args[1]
+    assert "F3 = try now" in text
+
+
+def test_probe_failure_announces_still_rate_limited(mocker):
+    downloader = YTDLPDownloader()
+    reporter = make_reporter(mocker)
+    downloader._note_rate_limit()
+    downloader._announce_rate_limit(reporter, probe=True)
+    assert "Still rate-limited" in reporter.log.call_args.args[1]
+
+
+def test_probe_success_lifts_cooldown(mocker, tmp_path):
+    patch_tmp(mocker, files_content="/x.mp3\n")
+    patch_popen(mocker, [], returncode=0)
+    downloader = YTDLPDownloader()
+    downloader._note_rate_limit()
+    assert downloader.force_resume() is True
+    downloader.download(
+        make_audio_job(output_dir=str(tmp_path)),
+        make_reporter(mocker),
+    )
+    assert downloader.is_rate_limited() is False
+    assert downloader._probe_in_flight is False

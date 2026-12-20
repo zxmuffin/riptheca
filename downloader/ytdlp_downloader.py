@@ -422,6 +422,7 @@ class YTDLPDownloader(IDownloader):
         self._restore_pacing_state()
         self._rate_limit_hits = 0
         self._rate_limit_announced = False
+        self._probe_in_flight = False
         self._state_lock = threading.Lock()
         self._gate = DownloadGate(
             self._max_concurrent_downloads(),
@@ -479,6 +480,20 @@ class YTDLPDownloader(IDownloader):
         """True while a YouTube rate-limit cooldown blocks new starts."""
         return self._pacing.is_blocked()
 
+    def force_resume(self) -> bool:
+        """Arm a one-download probe out of the rate-limit cooldown.
+
+        Returns True when a probe was armed; False while a probe is
+        already in flight or nothing is blocked.
+        """
+        with self._state_lock:
+            if self._probe_in_flight:
+                return False
+            if not self._pacing.arm_probe():
+                return False
+            self._probe_in_flight = True
+        return True
+
     def _downloads_per_hour(self) -> int:
         """Hourly download budget; 0 disables the proactive gate."""
         return read_int(
@@ -505,14 +520,19 @@ class YTDLPDownloader(IDownloader):
             self._pacing.block_until(),
         )
 
-    def _note_rate_limit(self) -> float:
-        """Open the breaker: drain the budget, raise the cooldown ladder."""
+    def _note_rate_limit(self, probe: bool = False) -> float:
+        """Open the breaker: drain the budget, raise the cooldown ladder.
+
+        A failed manual probe re-arms the current rung instead of
+        escalating: the user only confirmed the ban, not a new hit.
+        """
         with self._state_lock:
-            self._rate_limit_hits += 1
-            index = min(
-                self._rate_limit_hits, len(COOLDOWN_LADDER)
-            ) - 1
-            cooldown = COOLDOWN_LADDER[index]
+            if not probe:
+                self._rate_limit_hits += 1
+            rung = max(
+                1, min(self._rate_limit_hits, len(COOLDOWN_LADDER))
+            )
+            cooldown = COOLDOWN_LADDER[rung - 1]
         deadline = self._pacing.rate_limit_hit(cooldown)
         self._save_pacing_state()
         logger.warning(
@@ -522,17 +542,36 @@ class YTDLPDownloader(IDownloader):
         return deadline
 
     def _announce_rate_limit(
-        self, progress_reporter: IProgressReporter
+        self, progress_reporter: IProgressReporter, probe: bool = False
     ) -> None:
         with self._state_lock:
-            if self._rate_limit_announced:
-                return
-            self._rate_limit_announced = True
+            if not probe:
+                if self._rate_limit_announced:
+                    return
+                self._rate_limit_announced = True
         until = self._pacing.block_until()
+        stamp = time.strftime("%H:%M", time.localtime(until))
+        if probe:
+            text = f"Still rate-limited - pausing until {stamp}"
+        else:
+            text = (
+                "YouTube rate limit - pausing downloads until "
+                f"{stamp} (F3 = try now)"
+            )
+        progress_reporter.log("warning", text)
+
+    def _finish_rate_limit_pause(
+        self, progress_reporter: IProgressReporter
+    ) -> None:
+        """A successful download lifts the cooldown and resets the ladder."""
+        self._pacing.clear_block()
+        with self._state_lock:
+            self._probe_in_flight = False
+            if not self._rate_limit_announced:
+                return
+            self._rate_limit_announced = False
         progress_reporter.log(
-            "warning",
-            "YouTube rate limit - pausing downloads until "
-            f"{time.strftime('%H:%M', time.localtime(until))}",
+            "info", "Rate limit pause over - resuming"
         )
 
     def _announce_resume(
@@ -609,7 +648,10 @@ class YTDLPDownloader(IDownloader):
                     outcome = "cancelled"
                     raise
                 except RateLimitError:
-                    self._announce_rate_limit(progress_reporter)
+                    self._announce_rate_limit(
+                        progress_reporter, probe=self._probe_in_flight
+                    )
+                    self._probe_in_flight = False
                     raise
                 except _RetryableDownloadError as exc:
                     if attempt < attempts:
@@ -625,6 +667,7 @@ class YTDLPDownloader(IDownloader):
                     raise
                 outcome = "done"
                 self._rate_limit_hits = 0
+                self._finish_rate_limit_pause(progress_reporter)
                 return result
             raise RuntimeError("unreachable")
         finally:
@@ -869,7 +912,7 @@ class YTDLPDownloader(IDownloader):
             )
         if self._is_rate_limit_text(stderr_lower):
             self._sleep_escalated = True
-            self._note_rate_limit()
+            self._note_rate_limit(probe=self._probe_in_flight)
             return RateLimitError(
                 f"yt-dlp rate limit for {url}: {last_line}"
             )

@@ -713,6 +713,7 @@ def test_main_registers_folder_hotkey(wired):
 def test_main_registers_pause_hotkey(wired):
     downloader = wired["YTDLPDownloader"].return_value
     downloader.is_paused.return_value = False
+    downloader.is_rate_limited.return_value = False
     assert main_module.main() == 0
     reporter = wired["RichReporter"].return_value
     by_key = {
@@ -735,6 +736,31 @@ def test_main_registers_pause_hotkey(wired):
     reporter.set_paused.assert_called_with(False)
     reporter.set_hotkey_hint.assert_called_with(
         "f3", "F3 Pause"
+    )
+
+
+def test_main_f3_probes_during_rate_limit_pause(wired):
+    downloader = wired["YTDLPDownloader"].return_value
+    downloader.is_paused.return_value = False
+    downloader.is_rate_limited.return_value = True
+    downloader.force_resume.return_value = True
+    assert main_module.main() == 0
+    reporter = wired["RichReporter"].return_value
+    by_key = {
+        call.args[0]: call
+        for call in reporter.register_hotkey.call_args_list
+    }
+    toggle = by_key["f3"].args[2]
+
+    toggle()
+
+    downloader.force_resume.assert_called_once()
+    downloader.pause.assert_not_called()
+    reporter.set_paused.assert_not_called()
+    reporter.set_hotkey_hint.assert_called_with("f3", "F3 Pause")
+    assert (
+        mock.call("milestone", "Trying one download now.")
+        in reporter.log.call_args_list
     )
 
 

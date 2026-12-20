@@ -41,6 +41,8 @@ class PacingBudget:
         self._tokens = 0.0
         self._last_refill = time.monotonic()
         self._block_until = 0.0
+        # One-shot manual probe: allows a single start while blocked.
+        self._probe_ready = False
 
     def set_budget(self, downloads_per_hour: int) -> None:
         with self._lock:
@@ -83,6 +85,9 @@ class PacingBudget:
                     self._tokens + elapsed * self._rate_per_second,
                 )
             if time.time() < self._block_until:
+                if self._probe_ready:
+                    self._probe_ready = False
+                    return True
                 return False
             if self._rate_per_second > 0.0:
                 if self._tokens < 1.0:
@@ -114,6 +119,20 @@ class PacingBudget:
     def capacity(self) -> float:
         with self._lock:
             return self._capacity
+
+    def arm_probe(self) -> bool:
+        """Allow exactly one start while blocked; False if nothing to probe."""
+        with self._lock:
+            if time.time() >= self._block_until or self._probe_ready:
+                return False
+            self._probe_ready = True
+            return True
+
+    def clear_block(self) -> None:
+        """Lift the cooldown (a successful download resets the breaker)."""
+        with self._lock:
+            self._block_until = 0.0
+            self._probe_ready = False
 
 
 def save_state(path: Path, tokens: float, block_until: float) -> None:

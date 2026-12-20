@@ -177,6 +177,25 @@ class RipthecaServer:
     def _is_stopped(self) -> bool:
         return self.downloader.is_stopped()
 
+    def _sync_f3_hint(self) -> None:
+        """Mirror the rate-limit pause in the footer hint.
+
+        ``set_hotkey_hint`` lives on RichReporter, not on the
+        IProgressReporter contract, so it is duck-typed; a user
+        pause keeps the ``F3 Resume`` hint.
+        """
+        setter = getattr(self.progress, "set_hotkey_hint", None)
+        if not callable(setter):
+            return
+        paused = getattr(self.downloader, "is_paused", None)
+        if callable(paused) and paused():
+            return
+        blocked = getattr(self.downloader, "is_rate_limited", None)
+        if callable(blocked) and blocked():
+            setter("f3", "F3 Try now", alert=True)
+        else:
+            setter("f3", "F3 Pause")
+
     def _forget_submitted(self, task_id: str) -> None:
         with self._submit_lock:
             self._submitted.discard(task_id)

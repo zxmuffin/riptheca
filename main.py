@@ -334,6 +334,10 @@ def main() -> int:
             progress.set_hotkey_hint("f3", "F3 Pause")
             progress.log("milestone", "Downloads resumed.")
             return
+        if downloader.is_rate_limited() and downloader.force_resume():
+            progress.set_hotkey_hint("f3", "F3 Pause")
+            progress.log("milestone", "Trying one download now.")
+            return
         downloader.pause()
         progress.set_paused(True)
         progress.set_hotkey_hint("f3", "F3 Resume", alert=True)

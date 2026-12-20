@@ -2702,6 +2702,45 @@ def test_rate_limit_category_is_non_retryable():
     assert FailureCategory.RATE_LIMIT in _NON_RETRYABLE
 
 
+def test_sync_f3_hint_marks_try_now_when_blocked():
+    server = _make_server()
+    server.progress = Mock()
+    server.downloader = Mock()
+    server.downloader.is_paused.return_value = False
+    server.downloader.is_rate_limited.return_value = True
+
+    server._sync_f3_hint()
+
+    server.progress.set_hotkey_hint.assert_called_once_with(
+        "f3", "F3 Try now", alert=True
+    )
+
+
+def test_sync_f3_hint_restores_pause_when_free():
+    server = _make_server()
+    server.progress = Mock()
+    server.downloader = Mock()
+    server.downloader.is_paused.return_value = False
+    server.downloader.is_rate_limited.return_value = False
+
+    server._sync_f3_hint()
+
+    server.progress.set_hotkey_hint.assert_called_once_with(
+        "f3", "F3 Pause"
+    )
+
+
+def test_sync_f3_hint_keeps_user_pause():
+    server = _make_server()
+    server.progress = Mock()
+    server.downloader = Mock()
+    server.downloader.is_paused.return_value = True
+
+    server._sync_f3_hint()
+
+    server.progress.set_hotkey_hint.assert_not_called()
+
+
 def test_maybe_notify_all_done_prompts_on_batch_failures(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(retry_path=path)
