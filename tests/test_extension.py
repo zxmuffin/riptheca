@@ -6,10 +6,11 @@ import json
 import re
 from pathlib import Path
 
-from core.models import AudioFormat, VideoQuality
+from core.models import AudioFormat, ReleaseType, VideoQuality
 from infra.version import APP_VERSION
 from resolvers.router import Router
 from server.routes import _VALID_VIDEO_SORTS
+from server.task_runner import _RELEASE_FILTER_LABELS
 
 EXTENSION_DIR = Path("extension")
 FIREFOX_DIR = EXTENSION_DIR / "firefox"
@@ -148,6 +149,36 @@ def test_artist_markers_parity():
             url = f"https://music.youtube.com/{marker}test"
         assert Router._is_artist_page(url), (
             f"JS artist marker {marker!r} not recognized by "
+            f"Router._is_artist_page (url={url!r})"
+        )
+
+
+def test_release_filters_parity():
+    text = (FIREFOX_DIR / "background.js").read_text(encoding="utf-8")
+    m = re.search(r"const RELEASE_FILTERS = \[(.*?)\];", text, re.DOTALL)
+    assert m, "RELEASE_FILTERS not found in background.js"
+    js_ids = set(re.findall(r'id:\s*"([^"]+)"', m.group(1)))
+    py_ids = {v.value for v in ReleaseType} - {ReleaseType.VARIOUS.value}
+    assert js_ids == py_ids, (
+        f"RELEASE_FILTERS drift: JS={js_ids}, Python={py_ids}"
+    )
+    assert set(_RELEASE_FILTER_LABELS) == py_ids
+
+
+def test_artist_url_patterns_cover_artist_pages():
+    text = (FIREFOX_DIR / "background.js").read_text(encoding="utf-8")
+    m = re.search(
+        r"const ARTIST_URL_PATTERNS = \[(.*?)\];", text, re.DOTALL
+    )
+    assert m, "ARTIST_URL_PATTERNS not found in background.js"
+    patterns = re.findall(r'"([^"]+)"', m.group(1))
+    assert patterns, "ARTIST_URL_PATTERNS is empty"
+    for pattern in patterns:
+        assert pattern.startswith("*://music.youtube.com/"), pattern
+        path = pattern.split("music.youtube.com", 1)[1].rstrip("*")
+        url = f"https://music.youtube.com{path}test"
+        assert Router._is_artist_page(url), (
+            f"artist pattern {pattern!r} not recognized by "
             f"Router._is_artist_page (url={url!r})"
         )
 

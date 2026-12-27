@@ -2679,3 +2679,45 @@ def test_common_args_read_ytdlp_retries(mocker):
     assert args[args.index("--retries") + 1] == "1"
     assert args[args.index("--fragment-retries") + 1] == "2"
     assert args[args.index("--extractor-retries") + 1] == "0"
+
+
+def test_claim_output_blocks_a_second_holder():
+    downloader = YTDLPDownloader()
+    job = make_video_job(
+        output_dir="/out", filename_template="Song.mkv"
+    )
+    claim = downloader._claim_output(job)
+    assert claim
+    assert downloader._claim_output(job) is None
+    downloader._release_output(claim)
+    assert downloader._claim_output(job) is not None
+
+
+def test_run_job_safe_skips_a_claimed_path(mocker):
+    downloader = YTDLPDownloader()
+    job = make_video_job(
+        output_dir="/out", filename_template="Song.mkv"
+    )
+    downloader._claim_output(job)
+    download = mocker.patch.object(downloader, "_download_verified")
+    assert downloader._run_job_safe(
+        job, make_reporter(mocker), None, None
+    ) == (False, None, None, None)
+    download.assert_not_called()
+
+
+def test_run_job_safe_releases_the_claim(mocker):
+    downloader = YTDLPDownloader()
+    job = make_video_job(
+        output_dir="/out", filename_template="Song.mkv"
+    )
+    mocker.patch.object(
+        downloader, "_download_verified",
+        return_value="/out/Song.mkv",
+    )
+    ok, path, _err, _category = downloader._run_job_safe(
+        job, make_reporter(mocker), None, None
+    )
+    assert ok is True
+    assert path == "/out/Song.mkv"
+    assert downloader._claim_output(job) is not None

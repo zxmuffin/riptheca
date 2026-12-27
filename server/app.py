@@ -49,7 +49,11 @@ from server.routes import register_routes, _is_allowed_origin
 from server.scan_controller import ScanController
 from server.session_state import SessionStore
 from server.task_registry import TaskRegistry
-from server.task_runner import ReleaseTaskRunner, _NON_RETRYABLE
+from server.task_runner import (
+    ReleaseTaskRunner,
+    _NON_RETRYABLE,
+    _resolving_line,
+)
 
 log = logging.getLogger("werkzeug")
 _console_log = logging.getLogger("riptheca.console")
@@ -284,7 +288,7 @@ class RipthecaServer:
 
     def _shorten_path(self, path: str) -> str:
         folder = self.config.get("download_folder", "~/Downloads")
-        expanded = os.path.expanduser(str(folder))
+        expanded = os.path.normpath(os.path.expanduser(str(folder)))
         if not expanded:
             return path
         try:
@@ -296,10 +300,12 @@ class RipthecaServer:
         return rel
 
     def _download_base(self) -> str:
-        return os.path.expanduser(
-            str(
-                self.config.get(
-                    "download_folder", "~/Downloads"
+        return os.path.normpath(
+            os.path.expanduser(
+                str(
+                    self.config.get(
+                        "download_folder", "~/Downloads"
+                    )
                 )
             )
         )
@@ -724,7 +730,10 @@ class RipthecaServer:
             self._increment_failed_counter(added)
 
     # ----------------------------------------------------------- submit
-    def _submit_download(self, url, mode, quality, video_sort, context_artist):
+    def _submit_download(
+        self, url, mode, quality, video_sort, context_artist,
+        release_filter=None,
+    ):
         """Register a task and submit it to the executor."""
         failed_count = 0
         with self._all_done_lock:
@@ -733,7 +742,9 @@ class RipthecaServer:
                 failed_count = self._reset_stats_locked()
                 self._last_warned_epoch = -1
             self._all_done_notified = False
-            task = self.tasks.create(url, mode.value, quality)
+            task = self.tasks.create(
+                url, mode.value, quality, release_filter
+            )
 
         if needs_reset:
             self.progress.set_stats(planned=0, done=0, failed=failed_count)
@@ -752,6 +763,7 @@ class RipthecaServer:
                     quality,
                     video_sort,
                     context_artist,
+                    release_filter,
                 )
             )
 
@@ -764,6 +776,7 @@ class RipthecaServer:
                 quality,
                 video_sort,
                 context_artist,
+                release_filter,
             )
         self._sync_scan_hint()
         return task
@@ -935,6 +948,7 @@ class RipthecaServer:
 
     def _resolve_then_run(
         self, task_id, url, mode, quality, video_sort, context_artist=None,
+        release_filter=None,
     ) -> None:
         """Resolve in the resolve lane, then hand off to the download pool."""
         if self._shutdown_event.is_set() or self._draining:
@@ -942,13 +956,14 @@ class RipthecaServer:
             self._forget_submitted(task_id)
             return
         self.progress.log(
-            "info", f"Resolving: {url} ({mode.value}, {quality})"
+            "info", _resolving_line(url, mode, quality, release_filter)
         )
         try:
             groups = self.resolver.resolve(
                 url, mode, quality,
                 video_sort=video_sort,
                 context_artist=context_artist,
+                release_filter=release_filter,
             )
         except Exception as exc:  # noqa: BLE001
             self.progress.log("error", f"Couldn't process {url}: {exc}")
@@ -956,6 +971,7 @@ class RipthecaServer:
             self._session.remove_task(task_id)
             placeholder = self._resolve_placeholder_job(
                 url, mode, quality, video_sort, context_artist,
+                release_filter,
             )
             self._record_failure(
                 placeholder, str(exc), FailureCategory.RESOLVE,
@@ -967,6 +983,7 @@ class RipthecaServer:
         removed = self._remove_retry_candidate(
             self._resolve_placeholder_job(
                 url, mode, quality, video_sort, context_artist,
+                release_filter,
             )
         )
         self._decrement_failed_counter(removed)
@@ -1033,6 +1050,7 @@ class RipthecaServer:
             context_artist,
             groups,
             planned_counted,
+            release_filter=release_filter,
         )
         add_cb = getattr(future, "add_done_callback", None)
         if add_cb is not None:
@@ -1049,8 +1067,16 @@ class RipthecaServer:
                     self._pending_to_failures(pending[index:]), silent=True,
                 )
                 return
-            url, mode, quality, video_sort, context_artist = item
-            self._submit_download(url, mode, quality, video_sort, context_artist)
+            self._submit_download(*self._pending_fields(item))
+
+    @staticmethod
+    def _pending_fields(item) -> tuple:
+        """Normalize a pending request tuple (legacy items lack the filter)."""
+        url, mode, quality, video_sort, context_artist, *rest = item
+        return (
+            url, mode, quality, video_sort, context_artist,
+            rest[0] if rest else None,
+        )
 
     @staticmethod
     def _pending_to_failures(pending_list) -> List[Tuple[DownloadJob, str]]:
@@ -1060,27 +1086,34 @@ class RipthecaServer:
         as a resolve placeholder: the startup retry re-resolves the URL
         instead of downloading it as if it were a track.
         """
-        return [
-            (
-                RipthecaServer._resolve_placeholder_job(
-                    url, mode, quality, video_sort, context_artist,
-                ),
-                "server shutdown before start",
+        failures = []
+        for item in pending_list:
+            url, mode, quality, video_sort, context_artist, release_filter = (
+                RipthecaServer._pending_fields(item)
             )
-            for url, mode, quality, video_sort, context_artist
-            in pending_list
-        ]
+            failures.append(
+                (
+                    RipthecaServer._resolve_placeholder_job(
+                        url, mode, quality, video_sort, context_artist,
+                        release_filter,
+                    ),
+                    "server shutdown before start",
+                )
+            )
+        return failures
 
     @staticmethod
     def _resolve_placeholder_job(
         url, mode, quality, video_sort, context_artist,
+        release_filter=None,
     ) -> DownloadJob:
         """DownloadJob standing in for a source URL that failed to resolve.
 
         The queue stores DownloadJob dumps, so a failed resolve is parked
-        as a job with ``resolve_failed=True``: url, mode, quality and the
-        artist context are enough for the retry key and for re-entering
-        the resolve lane; title/artist are prompt placeholders.
+        as a job with ``resolve_failed=True``: url, mode, quality, the
+        artist context and the release filter are enough for the retry
+        key and for re-entering the resolve lane; title/artist are
+        prompt placeholders.
         """
         job = DownloadJob(
             url=url,
@@ -1089,6 +1122,7 @@ class RipthecaServer:
             artist=context_artist or "Unknown Artist",
             context_artist=context_artist,
             video_sort=video_sort,
+            release_filter=release_filter,
             resolve_failed=True,
         )
         if mode == DownloadMode.AUDIO:
@@ -1123,7 +1157,9 @@ class RipthecaServer:
         if self._resolve_executor is None:
             return
         quality = self._job_quality(job)
-        task = self.tasks.create(job.url, job.mode.value, quality)
+        task = self.tasks.create(
+            job.url, job.mode.value, quality, job.release_filter
+        )
         self._resolve_executor.submit(
             self._resolve_then_run,
             task.id,
@@ -1132,6 +1168,7 @@ class RipthecaServer:
             quality,
             job.video_sort,
             job.context_artist,
+            job.release_filter,
         )
         self._sync_scan_hint()
 
@@ -1139,7 +1176,7 @@ class RipthecaServer:
     def _run_task(
         self, task_id, url, mode, quality, video_sort,
         context_artist=None, groups=None, planned_counted=False,
-        session_base=None,
+        session_base=None, release_filter=None,
     ) -> None:
         if not self.tasks.mark_running(task_id):
             return
@@ -1148,6 +1185,7 @@ class RipthecaServer:
                 task_id, url, mode, quality, video_sort, context_artist, groups,
                 planned_counted=planned_counted,
                 session_base=session_base,
+                release_filter=release_filter,
             )
         except Exception as exc:  # noqa: BLE001
             self.progress.log("error", f"Couldn't process {url}: {exc}")
@@ -1229,6 +1267,7 @@ class RipthecaServer:
 
     def _queued_session_task(
         self, task_id, url, mode, quality, video_sort, context_artist,
+        release_filter=None,
     ) -> dict:
         """Session record for an accepted task that has no plan yet."""
         return {
@@ -1238,13 +1277,15 @@ class RipthecaServer:
             "quality": str(quality),
             "video_sort": video_sort,
             "context_artist": context_artist,
+            "release_filter": release_filter,
             "base": self._download_base(),
             "state": "queued",
             "releases": [],
         }
 
     def _pending_session_task(self, item, index: int) -> dict:
-        url, mode, quality, video_sort, context_artist = item
+        fields = self._pending_fields(item)
+        url, mode, quality, video_sort, context_artist, release_filter = fields
         return self._queued_session_task(
             f"pending-{index}-{int(time.time())}",
             url,
@@ -1252,6 +1293,7 @@ class RipthecaServer:
             quality,
             video_sort,
             context_artist,
+            release_filter,
         )
 
     # -------------------------------------------------- retry persistence
@@ -1566,6 +1608,7 @@ class RipthecaServer:
                     old["source_url"],
                     mode.value,
                     quality,
+                    old.get("release_filter"),
                 )
                 self._session.register_task(
                     self._queued_session_task(
@@ -1575,6 +1618,7 @@ class RipthecaServer:
                         quality,
                         old.get("video_sort"),
                         old.get("context_artist"),
+                        old.get("release_filter"),
                     )
                 )
                 self._resolve_executor.submit(
@@ -1585,6 +1629,7 @@ class RipthecaServer:
                     quality,
                     old.get("video_sort"),
                     old.get("context_artist"),
+                    old.get("release_filter"),
                 )
                 resumed += 1
                 continue
@@ -1611,7 +1656,8 @@ class RipthecaServer:
             if total == 0 or self._executor is None:
                 continue
             task = self.tasks.create(
-                old["source_url"], mode.value, quality
+                old["source_url"], mode.value, quality,
+                old.get("release_filter"),
             )
             self._session.register_task(
                 self._session_task_plan(

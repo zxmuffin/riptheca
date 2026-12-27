@@ -66,6 +66,8 @@ class DownloadJob(BaseModel):
     audio_format: AudioFormat | None = None
     video_quality: VideoQuality | None = None
     video_sort: str | None = None
+    # per-request release-type filter (artist catalog only, ADR 0018)
+    release_filter: str | None = None
     output_dir: str | None = None
     filename_template: str | None = None
     # True for a parked source URL whose resolve failed: the record keeps

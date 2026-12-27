@@ -158,8 +158,14 @@ class IResolver(ABC):
         *,
         video_sort: Optional[str] = None,
         context_artist: Optional[str] = None,
+        release_filter: Optional[str] = None,
     ) -> List[ReleaseGroup]:
-        """Resolve a URL into one or more release groups."""
+        """Resolve a URL into one or more release groups.
+
+        ``release_filter`` is a closed-set release type (see
+        ``ReleaseType``) that narrows a YT Music artist catalog;
+        every other URL ignores it.
+        """
 
     def enrich_video(self, url: str) -> dict:
         """Enrich metadata for a single video; no-op by default."""

@@ -32,6 +32,7 @@ class TaskRecord:
     url: str
     mode: str
     quality: str
+    release_filter: Optional[str] = None
     status: TaskStatus = TaskStatus.QUEUED
     progress: float = 0.0
     error: Optional[str] = None
@@ -68,7 +69,7 @@ class TaskRegistry:
     ) -> None:
         self._lock = threading.Lock()
         self._tasks: Dict[str, TaskRecord] = {}
-        self._active_by_key: Dict[Tuple[str, str, str], str] = {}
+        self._active_by_key: Dict[Tuple[str, str, str, Optional[str]], str] = {}
         self._ttl_seconds = max(0, ttl_minutes) * 60.0
         self._stale_timeout = max(0.0, stale_timeout_seconds)
         self._on_task_failed = on_task_failed
@@ -78,22 +79,33 @@ class TaskRegistry:
         self._failed_track_index: Dict[Tuple[str, str], set[str]] = {}
 
     @staticmethod
-    def _dedup_key(url: str, mode: str, quality: str) -> Tuple[str, str, str]:
-        """Stable dedup key: url plus the download configuration."""
-        return (url, mode.lower(), quality.lower())
+    def _dedup_key(
+        url: str, mode: str, quality: str,
+        release_filter: Optional[str] = None,
+    ) -> Tuple[str, str, str, Optional[str]]:
+        """Stable dedup key: url plus the download configuration.
 
-    def create(self, url: str, mode: str, quality: str) -> TaskRecord:
-        """Return active task for (url, mode, quality), or create new."""
+        ``release_filter`` is part of the key (ADR 0018): two requests
+        for the same artist with different release types are two tasks.
+        """
+        return (url, mode.lower(), quality.lower(), release_filter)
+
+    def create(
+        self, url: str, mode: str, quality: str,
+        release_filter: Optional[str] = None,
+    ) -> TaskRecord:
+        """Return active task for the config tuple, or create new."""
         with self._lock:
             stale = self._cleanup_expired_locked()
-            key = self._dedup_key(url, mode, quality)
+            key = self._dedup_key(url, mode, quality, release_filter)
             existing_id = self._active_by_key.get(key)
             if existing_id and existing_id in self._tasks:
                 record = self._tasks[existing_id]
             else:
                 task_id = uuid.uuid4().hex
                 record = TaskRecord(
-                    id=task_id, url=url, mode=mode, quality=quality
+                    id=task_id, url=url, mode=mode, quality=quality,
+                    release_filter=release_filter,
                 )
                 self._tasks[task_id] = record
                 self._active_by_key[key] = task_id
@@ -229,7 +241,9 @@ class TaskRegistry:
                 )
 
     def _release_key_locked(self, record: TaskRecord) -> None:
-        key = self._dedup_key(record.url, record.mode, record.quality)
+        key = self._dedup_key(
+            record.url, record.mode, record.quality, record.release_filter
+        )
         if self._active_by_key.get(key) == record.id:
             del self._active_by_key[key]
 

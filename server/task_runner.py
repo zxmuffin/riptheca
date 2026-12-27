@@ -100,6 +100,29 @@ class ScopedReporter(IProgressReporter):
 
 _RETRY_GROUP_TITLE = "retry-session"
 
+# Menu wording for a release filter (ADR 0018); the extension uses
+# the same three titles.
+_RELEASE_FILTER_LABELS = {
+    "album": "Albums only",
+    "ep": "EPs only",
+    "single": "Singles only",
+}
+
+
+def _release_filter_label(release_filter: str | None) -> str:
+    """Console label for a release filter (empty when there is none)."""
+    return _RELEASE_FILTER_LABELS.get(release_filter or "", "")
+
+
+def _resolving_line(
+    url: str, mode: DownloadMode, quality: str,
+    release_filter: str | None = None,
+) -> str:
+    """Console line for a request entering the resolve lane."""
+    label = _release_filter_label(release_filter)
+    suffix = f", {label}" if label else ""
+    return f"Resolving: {url} ({mode.value}, {quality}{suffix})"
+
 
 def _scope_label(
     groups: List[ReleaseGroup],
@@ -107,13 +130,16 @@ def _scope_label(
     url: str,
     context_artist: str | None,
     mode: DownloadMode,
+    release_filter: str | None = None,
 ) -> str:
     """Name the scope by what was resolved, not by provenance."""
     if not groups:
         return url
     if len(groups) > 1:
         artist = context_artist or groups[0].artist
-        return f"{artist} · {len(groups)} releases"
+        label = _release_filter_label(release_filter)
+        suffix = f" · {label}" if label else ""
+        return f"{artist} · {len(groups)} releases{suffix}"
     group = groups[0]
     if group.title != _RETRY_GROUP_TITLE:
         return group.title
@@ -147,7 +173,7 @@ class ReleaseTaskRunner:
     def run(
         self, task_id, url, mode, quality, video_sort,
         context_artist=None, groups=None, planned_counted=False,
-        session_base=None,
+        session_base=None, release_filter=None,
     ) -> None:
         is_retry_task = groups is not None
         if self.server._shutdown_event.is_set():
@@ -159,6 +185,7 @@ class ReleaseTaskRunner:
             return
         prepared = self._prepare_groups(
             task_id, url, mode, quality, video_sort, context_artist, groups,
+            release_filter=release_filter,
         )
         if prepared is None:
             self.server.progress.begin_scope(task_id, url)
@@ -169,7 +196,9 @@ class ReleaseTaskRunner:
         groups, total = prepared
         self.server.progress.begin_scope(
             task_id,
-            _scope_label(groups, total, url, context_artist, mode),
+            _scope_label(
+                groups, total, url, context_artist, mode, release_filter
+            ),
             total,
         )
         cursor = _ProgressCursor(
@@ -187,34 +216,43 @@ class ReleaseTaskRunner:
 
     def _prepare_groups(
         self, task_id, url, mode, quality, video_sort,
-        context_artist, groups,
+        context_artist, groups, release_filter=None,
     ) -> Optional[tuple[List[ReleaseGroup], int]]:
         """Resolve/validate; return (groups, total) or None."""
+        label = _release_filter_label(release_filter)
         if groups is None:
             self.server.progress.log(
-                "info", f"Resolving: {url} ({mode.value}, {quality})"
+                "info", _resolving_line(url, mode, quality, release_filter)
             )
             groups = self.server.resolver.resolve(
                 url, mode, quality,
                 video_sort=video_sort,
                 context_artist=context_artist,
+                release_filter=release_filter,
             )
         if not groups:
-            self.server.progress.log(
-                "warning", f"Nothing to download for {url}"
-            )
-            self.server.tasks.mark_failed(
-                task_id, f"No jobs resolved for {url}"
-            )
+            if label:
+                msg = f"Nothing to download for {url} ({label})"
+                self.server.progress.log("warning", msg)
+                self.server.tasks.mark_failed(task_id, msg)
+            else:
+                self.server.progress.log(
+                    "warning", f"Nothing to download for {url}"
+                )
+                self.server.tasks.mark_failed(
+                    task_id, f"No jobs resolved for {url}"
+                )
             return None
         total = sum(len(g.jobs) for g in groups)
         if total == 0:
             self.server.tasks.mark_failed(task_id, "No items to download")
             return None
+        suffix = f" ({label})" if label else ""
         self.server.progress.log(
             "milestone",
             f"Resolved {self.server._pluralize(total, 'item', 'items')} in "
-            f"{self.server._pluralize(len(groups), 'group', 'groups')}",
+            f"{self.server._pluralize(len(groups), 'group', 'groups')}"
+            f"{suffix}",
         )
         return groups, total
 
@@ -224,9 +262,11 @@ class ReleaseTaskRunner:
         all_failures: List[
             Tuple[DownloadJob, str, FailureCategory]
         ] = []
-        window = max(1, self.server._group_window())
         start = 0
         while start < len(groups):
+            # Re-read per pass: an F4/F5 profile switch must reach a
+            # task that is already running at the next window boundary.
+            window = max(1, self.server._group_window())
             if (
                 self.server._shutdown_event.is_set()
                 or self.server._is_stopped()

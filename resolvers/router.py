@@ -78,10 +78,11 @@ class Router(IResolver):
         *,
         video_sort: Optional[str] = None,
         context_artist: Optional[str] = None,
+        release_filter: Optional[str] = None,
     ) -> List[ReleaseGroup]:
         """Resolve a URL via the appropriate resolver (cached)."""
         key = self._cache_key(
-            url, mode, quality, video_sort, context_artist
+            url, mode, quality, video_sort, context_artist, release_filter
         )
         cached = self._cache_get(key)
         if cached is not None:
@@ -103,6 +104,7 @@ class Router(IResolver):
             quality,
             video_sort=video_sort,
             context_artist=context_artist,
+            release_filter=release_filter,
         )
         if groups and self._disk is not None:
             self._cache_set(
@@ -122,6 +124,7 @@ class Router(IResolver):
         *,
         video_sort: Optional[str] = None,
         context_artist: Optional[str] = None,
+        release_filter: Optional[str] = None,
     ) -> List[ReleaseGroup]:
         """Resolve through the selected resolver and apply fallback."""
         if self._is_ytmusic_url(url):
@@ -132,6 +135,7 @@ class Router(IResolver):
                     quality,
                     video_sort=video_sort,
                     context_artist=context_artist,
+                    release_filter=release_filter,
                 )
             except (RuntimeError, ValueError) as exc:
                 if self._is_artist_page(url):
@@ -160,6 +164,7 @@ class Router(IResolver):
         quality: str,
         video_sort: Optional[str],
         context_artist: Optional[str],
+        release_filter: Optional[str] = None,
     ) -> str:
         raw = "|".join(
             (
@@ -168,6 +173,7 @@ class Router(IResolver):
                 str(quality),
                 str(video_sort or ""),
                 str(context_artist or ""),
+                str(release_filter or ""),
             )
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -379,6 +379,7 @@ def test_download_route_queues_during_scan(tmp_path, mocker):
             "mp3",
             None,
             None,
+            None,
         )
     ]
     server._submit_download.assert_not_called()

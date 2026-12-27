@@ -24,7 +24,7 @@ from core.models import (
 from infra import ytdlp_cli
 from infra.binaries import binary_name
 from infra.cache import CacheStats, DiskCache
-from infra.config import DEFAULTS, read_float, read_int
+from infra.config import read_float, read_int
 from infra.retry import retry_call
 from resolvers.base import clean_music_title, make_quality
 from resolvers.ytmusic_client import (
@@ -45,14 +45,6 @@ _L1_MAX_ENTRIES = 512
 
 # Catalog album lookup parallelism (ADR 0013): internal constant.
 _RESOLVE_CONCURRENCY = 4
-
-# artist page: release type -> batch_get_* flag that enables it.
-_BATCH_GET_FLAGS = {
-    ReleaseType.ALBUM: "batch_get_albums",
-    ReleaseType.EP: "batch_get_eps",
-    ReleaseType.SINGLE: "batch_get_singles",
-}
-
 
 _HTML_HEADERS = {
     "User-Agent": (
@@ -223,8 +215,18 @@ class YTMusicResolver(IResolver):
         *,
         video_sort: Optional[str] = None,
         context_artist: Optional[str] = None,
+        release_filter: Optional[str] = None,
     ) -> List[ReleaseGroup]:
-        """Resolve a YT Music URL into release groups."""
+        """Resolve a YT Music URL into release groups.
+
+        ``release_filter`` narrows an artist catalog to one release
+        type; on every other URL it is ignored with one INFO line.
+        """
+        if release_filter is not None and not self._extract_artist(url):
+            logger.info(
+                "release filter ignored: url is not an artist catalog: %s",
+                url,
+            )
         album_context: dict = {}
         if context_artist is not None:
             album_context["context_artist"] = context_artist
@@ -274,6 +276,7 @@ class YTMusicResolver(IResolver):
         if artist_ref:
             return self._resolve_artist(
                 artist_ref, url, mode, quality, video_sort,
+                release_filter=release_filter,
                 **album_context,
             )
 
@@ -770,6 +773,7 @@ class YTMusicResolver(IResolver):
         quality: str,
         video_sort: Optional[str] = None,
         context_artist: Optional[str] = None,
+        release_filter: Optional[str] = None,
     ) -> List[ReleaseGroup]:
         channel_id = self._resolve_channel_id(artist_ref, url)
         logger.info("artist stage: channelId=%s", channel_id)
@@ -783,67 +787,56 @@ class YTMusicResolver(IResolver):
             is_cacheable=_catalog_has_items,
         )
 
-        all_ids: List[str] = []
         browse_ids: List[str] = []
         for cat_key in ("albums", "singles"):
             category = catalog.get(cat_key) or {}
             for browse_id in category.get("items") or []:
-                if not browse_id:
-                    continue
-                if browse_id not in all_ids:
-                    all_ids.append(browse_id)
-                if browse_id in browse_ids:
-                    continue
-                if self._section_enabled(cat_key):
+                if browse_id and browse_id not in browse_ids:
                     browse_ids.append(browse_id)
 
-        logger.info(
-            "artist stage: catalog fetched, releases=%d, enabled=%d",
-            len(all_ids),
-            len(browse_ids),
-        )
-        if not all_ids:
+        if not browse_ids:
             raise ValueError(
                 "Artist catalog is empty: "
                 f"{channel_id}"
             )
-        if not browse_ids:
-            logger.info(
-                "artist stage: every release type is disabled; "
-                "nothing to fetch"
-            )
-            return []
 
         workers = self._resolve_concurrency()
         if workers <= 1 or len(browse_ids) <= 1:
-            groups: List[ReleaseGroup] = []
+            found: List[ReleaseGroup] = []
             for browse_id in browse_ids:
                 group = self._resolve_one(
                     browse_id, mode, quality, video_sort, context_artist
                 )
-                if group is not None and self._keep_release(group):
-                    groups.append(group)
-            return groups
+                if group is not None:
+                    found.append(group)
+        else:
 
-        with ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="riptheca-resolve"
-        ) as executor:
-            futures = [
-                executor.submit(
-                    self._resolve_one,
-                    browse_id,
-                    mode,
-                    quality,
-                    video_sort,
-                    context_artist,
-                )
-                for browse_id in browse_ids
-            ]
-        groups = []
-        for future in futures:
-            result = future.result()
-            if result is not None and self._keep_release(result):
-                groups.append(result)
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="riptheca-resolve"
+            ) as executor:
+                futures = [
+                    executor.submit(
+                        self._resolve_one,
+                        browse_id,
+                        mode,
+                        quality,
+                        video_sort,
+                        context_artist,
+                    )
+                    for browse_id in browse_ids
+                ]
+            found = []
+            for future in futures:
+                result = future.result()
+                if result is not None:
+                    found.append(result)
+        groups = self._filter_releases(found, release_filter)
+        logger.info(
+            "artist stage: catalog fetched, releases=%d, kept=%d, filter=%s",
+            len(browse_ids),
+            len(groups),
+            release_filter or "all",
+        )
         return groups
 
     def _resolve_one(
@@ -864,34 +857,18 @@ class YTMusicResolver(IResolver):
             logger.warning("skip album %s: %s", browse_id, exc)
             return None
 
-    def _batch_get(self, key: str) -> bool:
-        """Read a batch_get_* release filter; default from DEFAULTS."""
-        default = bool(DEFAULTS[key])
-        if self.config is None:
-            return default
-        return bool(self.config.get(key, default))
-
-    def _section_enabled(self, cat_key: str) -> bool:
-        """True when a catalog shelf has at least one enabled type."""
-        if cat_key == "albums":
-            return self._batch_get("batch_get_albums")
-        return self._batch_get("batch_get_singles") or self._batch_get(
-            "batch_get_eps"
-        )
-
-    def _keep_release(self, group: Any) -> bool:
-        """Drop a resolved artist release whose type is switched off."""
-        flag = _BATCH_GET_FLAGS.get(getattr(group, "type", None))
-        if flag is None:
-            return True
-        if self._batch_get(flag):
-            return True
-        logger.info(
-            "artist stage: skip release %s (type %s disabled)",
-            getattr(group, "title", "?"),
-            getattr(group, "type", "?"),
-        )
-        return False
+    @staticmethod
+    def _filter_releases(
+        groups: List[ReleaseGroup], release_filter: Optional[str]
+    ) -> List[ReleaseGroup]:
+        """Keep only releases whose type matches the request filter."""
+        if release_filter is None:
+            return groups
+        return [
+            group
+            for group in groups
+            if getattr(group.type, "value", None) == release_filter
+        ]
 
     def _resolve_channel_id(self, artist_ref: str, url: str) -> str:
         """Resolve an artist channelId via MPAD token, HTML, then yt-dlp.

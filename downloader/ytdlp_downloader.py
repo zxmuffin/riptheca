@@ -472,6 +472,10 @@ class YTDLPDownloader(IDownloader):
         self._bot_pause_until = 0.0
         self._probe_in_flight = False
         self._state_lock = threading.Lock()
+        # Output paths owned by a live job (ADR 0018 follow-up): two
+        # tasks that resolved the same release never write one file.
+        self._claimed_paths: set[str] = set()
+        self._claims_lock = threading.Lock()
         self._bot_abort = threading.Event()
         self._gate = DownloadGate(
             self._max_concurrent_downloads(),
@@ -1231,7 +1235,55 @@ class YTDLPDownloader(IDownloader):
             maximum=60,
         )
 
+    def _claim_output(self, job: DownloadJob) -> Optional[str]:
+        """Claim the job's output path; None when another job owns it.
+
+        An empty string means the job has no resolved path yet and is
+        not tracked.
+        """
+        if not job.output_dir or not job.filename_template:
+            return ""
+        key = str(Path(job.output_dir) / job.filename_template)
+        with self._claims_lock:
+            if key in self._claimed_paths:
+                return None
+            self._claimed_paths.add(key)
+        return key
+
+    def _release_output(self, key: str) -> None:
+        """Release a path claimed by ``_claim_output``."""
+        if not key:
+            return
+        with self._claims_lock:
+            self._claimed_paths.discard(key)
+
     def _run_job_safe(
+        self,
+        job: DownloadJob,
+        reporter: IProgressReporter,
+        on_job_complete: Optional[Callable[[DownloadJob, str], None]],
+        on_job_failed: Optional[
+            Callable[[DownloadJob, str, FailureCategory], None]
+        ],
+    ) -> Tuple[
+        bool, Optional[str], Optional[str], FailureCategory | None
+    ]:
+        """Claim the target path, run the job, release the claim."""
+        claim = self._claim_output(job)
+        if claim is None:
+            logger.info(
+                "skip %s: another task is downloading this path",
+                job.filename_template,
+            )
+            return (False, None, None, None)
+        try:
+            return self._run_claimed_job(
+                job, reporter, on_job_complete, on_job_failed
+            )
+        finally:
+            self._release_output(claim)
+
+    def _run_claimed_job(
         self,
         job: DownloadJob,
         reporter: IProgressReporter,

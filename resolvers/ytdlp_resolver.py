@@ -43,12 +43,14 @@ class YTDLPResolver(IResolver):
         *,
         video_sort: Optional[str] = None,
         context_artist: Optional[str] = None,
+        release_filter: Optional[str] = None,
     ) -> List[ReleaseGroup]:
         """Resolve a URL into release groups using yt-dlp.
 
-        ``context_artist`` is accepted to satisfy the IResolver contract
-        but ignored: flat-playlist metadata does not carry artist context
-        (the ytmusic resolver is the one that consumes it).
+        ``context_artist`` and ``release_filter`` are accepted to satisfy
+        the IResolver contract but ignored: flat-playlist metadata does
+        not carry artist context, and the release filter applies to a YT
+        Music artist catalog only (the ytmusic resolver consumes it).
         """
         args: List[str] = [
             self.ytdlp_path,

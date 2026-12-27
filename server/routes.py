@@ -10,6 +10,8 @@ from core.models import DownloadMode
 
 _EXTENSION_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 _VALID_VIDEO_SORTS = frozenset({None, "res,br", "res,fps"})
+# ReleaseType values an artist request may narrow to (ADR 0018).
+_VALID_RELEASE_FILTERS = frozenset({None, "album", "ep", "single"})
 # Advisory only: one WARNING per pending burst, no request is rejected.
 _PENDING_WARN_THRESHOLD = 100
 
@@ -108,6 +110,29 @@ def register_routes(app, server) -> None:
                 400,
             )
 
+        release_filter = data.get("release_filter")
+        if release_filter is not None and not isinstance(
+            release_filter, str
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": f"Invalid release_filter: "
+                        f"{release_filter}"
+                    }
+                ),
+                400,
+            )
+        if isinstance(release_filter, str):
+            release_filter = release_filter.strip().lower() or None
+        if release_filter not in _VALID_RELEASE_FILTERS:
+            return (
+                jsonify(
+                    {"error": f"Invalid release_filter: {release_filter}"}
+                ),
+                400,
+            )
+
         if server._shutdown_event.is_set():
             return (
                 jsonify({"error": "Server is shutting down"}),
@@ -122,7 +147,10 @@ def register_routes(app, server) -> None:
             overflow = False
             with server._pending_lock:
                 server._pending_tasks.append(
-                    (url, mode, quality, video_sort, context_artist)
+                    (
+                        url, mode, quality, video_sort,
+                        context_artist, release_filter,
+                    )
                 )
                 overflow = (
                     len(server._pending_tasks)
@@ -157,7 +185,8 @@ def register_routes(app, server) -> None:
             )
 
         task = server._submit_download(
-            url, mode, quality, video_sort, context_artist
+            url, mode, quality, video_sort, context_artist,
+            release_filter,
         )
         return (
             jsonify(

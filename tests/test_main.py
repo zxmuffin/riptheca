@@ -663,6 +663,22 @@ def test_prepare_download_folder_creates_missing(tmp_path):
     config.set.assert_not_called()
 
 
+def test_prepare_download_folder_normalizes_separators(tmp_path):
+    folder = tmp_path / "norm"
+    raw = str(folder) + "/"
+    config = mock.MagicMock()
+    config.get.side_effect = lambda key, default=None: raw
+
+    result = main_module.prepare_download_folder(config)
+
+    expected = main_module.os.path.normpath(raw)
+    assert result == (
+        expected,
+        ("info", f"Created download folder: {expected}"),
+    )
+    assert folder.is_dir()
+
+
 def test_prepare_download_folder_falls_back_on_oserror(
     monkeypatch, tmp_path
 ):

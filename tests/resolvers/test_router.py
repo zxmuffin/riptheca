@@ -376,7 +376,11 @@ def test_resolve_cache_key_includes_arguments(mocker, tmp_path):
         url, DownloadMode.AUDIO, "mp3",
         context_artist="Artist",
     )
-    assert ytdlp.resolve.call_count == 4
+    router.resolve(
+        url, DownloadMode.AUDIO, "mp3",
+        release_filter="ep",
+    )
+    assert ytdlp.resolve.call_count == 5
 
 
 def test_resolve_cache_disk_survives_router_instances(

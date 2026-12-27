@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 APP_NAME = "Riptheca"
-APP_VERSION = "1.2.0"
-APP_BUILD_DATE = "2026-12-27"
+APP_VERSION = "1.4.0"
+APP_BUILD_DATE = "2026-12-28"
 
 
 def version_parts(version: str = APP_VERSION) -> tuple[int, int, int, int]:

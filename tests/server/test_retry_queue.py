@@ -55,6 +55,17 @@ def test_save_dedupes_identical_job(queue, queue_path):
     assert len(records) == 1
 
 
+def test_save_keeps_records_per_release_filter(queue, queue_path):
+    ep = make_job()
+    ep.release_filter = "ep"
+    single = make_job()
+    single.release_filter = "single"
+    assert queue.save([(ep, "boom")]) == 1
+    assert queue.save([(single, "boom")]) == 1
+    records = json.loads(queue_path.read_text(encoding="utf-8"))
+    assert len(records) == 2
+
+
 def test_save_accepts_three_tuples(queue, queue_path):
     failures = [(make_job(), "boom", FailureCategory.BOT)]
     assert queue.save(failures) == 1

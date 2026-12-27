@@ -129,7 +129,7 @@ def test_artist_dispatch(mocker, url, ref):
     resolver._resolve_artist = mocker.Mock(return_value=["G"])
     result = resolver.resolve(url, DownloadMode.AUDIO, "mp3")
     resolver._resolve_artist.assert_called_once_with(
-        ref, url, DownloadMode.AUDIO, "mp3", None
+        ref, url, DownloadMode.AUDIO, "mp3", None, release_filter=None
     )
     assert result == ["G"]
 
@@ -1573,7 +1573,7 @@ def test_memory_ttl_zero_keeps_disk_cache(mocker, tmp_path):
     }
 
 
-# --- batch_get_* release filters -------------------------------
+# --- release_filter on the artist branch ------------------------
 
 
 def _artist_resolver(mocker, config_values=None):
@@ -1599,71 +1599,63 @@ def _artist_resolver(mocker, config_values=None):
     return resolver
 
 
-def test_artist_skips_disabled_album_type(mocker):
-    resolver = _artist_resolver(
-        mocker, {"batch_get_albums": False}
-    )
-    groups = resolver._resolve_artist(
-        "@handle", "url", DownloadMode.AUDIO, "mp3"
-    )
-    assert [group.type for group in groups] == [
-        ReleaseType.EP,
-        ReleaseType.SINGLE,
-    ]
-
-
-def test_artist_skips_disabled_ep_and_singles(mocker):
-    resolver = _artist_resolver(
-        mocker,
-        {"batch_get_eps": False, "batch_get_singles": False},
-    )
-    groups = resolver._resolve_artist(
-        "@handle", "url", DownloadMode.AUDIO, "mp3"
-    )
-    assert [group.type for group in groups] == [ReleaseType.ALBUM]
-
-
-def test_artist_keeps_ep_when_only_singles_disabled(mocker):
-    resolver = _artist_resolver(
-        mocker, {"batch_get_singles": False}
-    )
+def test_artist_without_filter_keeps_all_types(mocker):
+    resolver = _artist_resolver(mocker)
     groups = resolver._resolve_artist(
         "@handle", "url", DownloadMode.AUDIO, "mp3"
     )
     assert [group.type for group in groups] == [
         ReleaseType.ALBUM,
         ReleaseType.EP,
+        ReleaseType.SINGLE,
     ]
 
 
-def test_artist_all_types_disabled_returns_empty(mocker):
-    resolver = _artist_resolver(
-        mocker,
-        {
-            "batch_get_albums": False,
-            "batch_get_eps": False,
-            "batch_get_singles": False,
-        },
+def test_artist_filter_keeps_only_albums(mocker):
+    resolver = _artist_resolver(mocker)
+    groups = resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3",
+        release_filter="album",
     )
-    assert (
-        resolver._resolve_artist(
-            "@handle", "url", DownloadMode.AUDIO, "mp3"
-        )
-        == []
-    )
+    assert [group.type for group in groups] == [ReleaseType.ALBUM]
 
 
-def test_album_url_ignores_batch_get_flags(mocker):
-    resolver, client = make_resolver(
-        mocker,
-        config_values={
-            "batch_get_albums": False,
-            "batch_get_eps": False,
-            "batch_get_singles": False,
-        },
+def test_artist_filter_keeps_only_eps(mocker):
+    resolver = _artist_resolver(mocker)
+    groups = resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3",
+        release_filter="ep",
     )
+    assert [group.type for group in groups] == [ReleaseType.EP]
+
+
+def test_artist_filter_keeps_only_singles(mocker):
+    resolver = _artist_resolver(mocker)
+    groups = resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3",
+        release_filter="single",
+    )
+    assert [group.type for group in groups] == [ReleaseType.SINGLE]
+
+
+def test_artist_filter_still_resolves_every_release(mocker):
+    resolver = _artist_resolver(mocker)
+    resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3",
+        release_filter="single",
+    )
+    assert resolver.client.get_album.call_count == 3
+
+
+def test_release_filter_ignored_for_single_release_url(mocker, caplog):
+    resolver, client = make_resolver(mocker)
     client.get_album.return_value = make_album(type="Single")
-    group = resolver._resolve_album(
-        "MPREb_x", DownloadMode.AUDIO, "mp3"
-    )
-    assert group.type == ReleaseType.SINGLE
+    with caplog.at_level("INFO", logger="resolvers.ytmusic_resolver"):
+        groups = resolver.resolve(
+            "https://music.youtube.com/browse/MPREb_x",
+            DownloadMode.AUDIO,
+            "mp3",
+            release_filter="album",
+        )
+    assert [group.type for group in groups] == [ReleaseType.SINGLE]
+    assert "release filter ignored" in caplog.text

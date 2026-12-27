@@ -1,0 +1,53 @@
+# Python noise
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Secrets — стена доступа ИИ
+.env
+.env.*
+*.key
+*.pem
+secrets.*
+credentials.*
+
+# Project noise
+*.bak
+*.log
+*.orig
+*.rej
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.history/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Build artifacts
+build/
+site/
+
+# Self / local AI rules
+.clinerules
+
+# Logs the app writes for diagnosis: agents may read them, nothing else in dist/
+*.log
+!dist/*.log
+
+# VCS
+.git/

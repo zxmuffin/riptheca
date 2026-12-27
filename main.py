@@ -87,8 +87,10 @@ def open_download_folder(
     progress: IProgressReporter,
 ) -> bool:
     """Open the configured download folder in the file manager."""
-    folder = os.path.expanduser(
-        str(config.get("download_folder", "~/Downloads"))
+    folder = os.path.normpath(
+        os.path.expanduser(
+            str(config.get("download_folder", "~/Downloads"))
+        )
     )
     if not folder or not os.path.isdir(folder):
         progress.log(
@@ -122,10 +124,12 @@ def prepare_download_folder(
     Returns the folder in use and an optional ``(level, message)``
     notice for the info panel.
     """
-    default_folder = os.path.expanduser(DEFAULT_DOWNLOAD_FOLDER)
+    default_folder = os.path.normpath(
+        os.path.expanduser(DEFAULT_DOWNLOAD_FOLDER)
+    )
     raw = config.get("download_folder", DEFAULT_DOWNLOAD_FOLDER)
-    folder = os.path.expanduser(
-        str(raw) if raw else DEFAULT_DOWNLOAD_FOLDER
+    folder = os.path.normpath(
+        os.path.expanduser(str(raw) if raw else DEFAULT_DOWNLOAD_FOLDER)
     )
     existed = os.path.isdir(folder)
     try:

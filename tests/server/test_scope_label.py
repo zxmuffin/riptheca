@@ -30,9 +30,11 @@ def _group(title, jobs, artist="Korn", kind=ReleaseType.ALBUM):
     )
 
 
-def _call(groups, total, url, context_artist, mode):
+def _call(
+    groups, total, url, context_artist, mode, release_filter=None
+):
     return _scope_label(
-        groups, total, url, context_artist, mode
+        groups, total, url, context_artist, mode, release_filter
     )
 
 
@@ -51,6 +53,17 @@ def test_artist_page_counts_releases():
     assert _call(
         groups, 24, "https://x/@korn", "Korn", DownloadMode.AUDIO
     ) == "Korn · 2 releases"
+
+
+def test_artist_page_names_the_release_filter():
+    groups = [
+        _group("Issues", [_job("https://x/1")]),
+        _group("Follow the Leader", [_job("https://x/2")]),
+    ]
+    assert _call(
+        groups, 24, "https://x/@korn", "Korn", DownloadMode.AUDIO,
+        "ep",
+    ) == "Korn · 2 releases · EPs only"
 
 
 def test_retry_batch_is_named_by_album():

@@ -217,6 +217,38 @@ def test_process_groups_merges_window(mocker):
     assert [job.title for job in first.jobs] == ["t0", "t1"]
 
 
+def test_process_groups_rereads_window_each_pass(mocker):
+    """A profile switch mid-task widens the next window (F4/F5)."""
+    server = mocker.Mock()
+    server._shutdown_event.is_set.return_value = False
+    server._is_stopped.return_value = False
+    server.downloader.is_draining.return_value = False
+    # low (1) on the first pass, medium/high (2) from the next one.
+    server._group_window.side_effect = [1, 2, 2]
+    server.sorter.resolve.side_effect = lambda job: job
+    runner = ReleaseTaskRunner(server)
+    runner._download_group = mocker.Mock(return_value=([], []))
+    runner._sleep_between_groups = mocker.Mock()
+    groups = [
+        ReleaseGroup(
+            type=ReleaseType.ALBUM,
+            title=f"a{index}",
+            artist="x",
+            jobs=[make_job(f"t{index}")],
+        )
+        for index in range(4)
+    ]
+
+    runner._process_groups(groups, mocker.Mock())
+
+    assert runner._download_group.call_count == 3
+    sizes = [
+        len(call.args[0].jobs)
+        for call in runner._download_group.call_args_list
+    ]
+    assert sizes == [1, 2, 1]
+
+
 def test_process_groups_skips_resolved_jobs(mocker):
     server = mocker.Mock()
     server._shutdown_event.is_set.return_value = False

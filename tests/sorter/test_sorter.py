@@ -35,12 +35,12 @@ def make_job(**overrides):
 
 @pytest.fixture()
 def base_config(tmp_path):
-    # Production defaults to separate_formats=True (infra.config.DEFAULTS), but
+    # Production defaults to subfolder_formats=True (infra.config.DEFAULTS), but
     # these layout tests assert the flat layout, so they opt out explicitly.
-    return FakeConfig({"download_folder": str(tmp_path), "separate_formats": False})
+    return FakeConfig({"download_folder": str(tmp_path), "subfolder_formats": False})
 
 
-def test_album_layout(tmp_path, base_config):
+def test_album_layout_flat_by_default(tmp_path, base_config):
     sorter = Sorter(base_config)
     job = make_job(
         release_type=ReleaseType.ALBUM,
@@ -49,8 +49,29 @@ def test_album_layout(tmp_path, base_config):
         track_number=3,
     )
     resolved = sorter.resolve(job)
-    assert resolved.output_dir == str(tmp_path / "Artist" / "Albums" / "2021 - Album")
+    assert resolved.output_dir == str(tmp_path / "Artist" / "2021 - Album")
     assert resolved.filename_template == "03 - Song.mp3"
+
+
+def test_album_layout_with_kind_folder(tmp_path):
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "subfolder_formats": False,
+            "subfolder_albums": True,
+        }
+    )
+    resolved = Sorter(config).resolve(
+        make_job(
+            release_type=ReleaseType.ALBUM,
+            album="Album",
+            year=2021,
+            track_number=3,
+        )
+    )
+    assert resolved.output_dir == str(
+        tmp_path / "Artist" / "Albums" / "2021 - Album"
+    )
 
 
 def test_single_layout(tmp_path, base_config):
@@ -71,8 +92,10 @@ def test_release_types_merge_into_artist_folder(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "separate_formats": False,
-            "separate_release_types": False,
+            "subfolder_formats": False,
+            "subfolder_albums": False,
+            "subfolder_eps": False,
+            "subfolder_singles": False,
         }
     )
     sorter = Sorter(config)
@@ -91,8 +114,10 @@ def test_release_types_merge_ignores_kind(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "separate_formats": False,
-            "separate_release_types": False,
+            "subfolder_formats": False,
+            "subfolder_albums": False,
+            "subfolder_eps": False,
+            "subfolder_singles": False,
         }
     )
     sorter = Sorter(config)
@@ -108,15 +133,24 @@ def test_release_types_merge_ignores_kind(tmp_path):
         )
 
 
-def test_release_types_default_keeps_kind_folder(tmp_path):
+def test_default_layout_nests_ep_and_single_only(tmp_path):
     config = FakeConfig(
-        {"download_folder": str(tmp_path), "separate_formats": False}
+        {"download_folder": str(tmp_path), "subfolder_formats": False}
     )
-    resolved = Sorter(config).resolve(
+    sorter = Sorter(config)
+    album = sorter.resolve(
         make_job(release_type=ReleaseType.ALBUM, album="Album", year=2021)
     )
-    assert resolved.output_dir == str(
-        tmp_path / "Artist" / "Albums" / "2021 - Album"
+    ep = sorter.resolve(
+        make_job(release_type=ReleaseType.EP, album="Short", year=2019)
+    )
+    single = sorter.resolve(
+        make_job(release_type=ReleaseType.SINGLE, album="Hit", year=2020)
+    )
+    assert album.output_dir == str(tmp_path / "Artist" / "2021 - Album")
+    assert ep.output_dir == str(tmp_path / "Artist" / "EPs" / "2019 - Short")
+    assert single.output_dir == str(
+        tmp_path / "Artist" / "Singles" / "2020 - Hit"
     )
 
 
@@ -133,7 +167,7 @@ def test_various_track_number_ignores_date_keys(tmp_path):
         {
             "download_folder": str(tmp_path),
             "video_date_prefix_standalone": True,
-            "separate_formats": False,
+            "subfolder_formats": False,
         }
     )
     sorter = Sorter(config)
@@ -151,7 +185,7 @@ def test_various_track_number_ignores_date_keys(tmp_path):
 
 def test_playlist_date_prefix_default_on(tmp_path):
     config = FakeConfig(
-        {"download_folder": str(tmp_path), "separate_formats": False}
+        {"download_folder": str(tmp_path), "subfolder_formats": False}
     )
     sorter = Sorter(config)
     job = make_job(
@@ -167,7 +201,7 @@ def test_playlist_date_prefix_off(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "separate_formats": False,
+            "subfolder_formats": False,
             "video_date_prefix_playlist": False,
         }
     )
@@ -183,7 +217,7 @@ def test_playlist_date_prefix_off(tmp_path):
 
 def test_channel_video_has_no_number_or_date(tmp_path):
     config = FakeConfig(
-        {"download_folder": str(tmp_path), "separate_formats": False}
+        {"download_folder": str(tmp_path), "subfolder_formats": False}
     )
     sorter = Sorter(config)
     job = make_job(
@@ -199,7 +233,7 @@ def test_channel_video_date_prefix_by_standalone_key(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "separate_formats": False,
+            "subfolder_formats": False,
             "video_date_prefix_standalone": True,
         }
     )
@@ -231,9 +265,9 @@ def test_single_track_with_release_date(tmp_path):
     assert resolved.filename_template == "2021.10.05 - Song.mp3"
 
 
-def test_separate_formats_video(tmp_path):
+def test_subfolder_formats_video(tmp_path):
     config = FakeConfig(
-        {"download_folder": str(tmp_path), "separate_formats": True}
+        {"download_folder": str(tmp_path), "subfolder_formats": True}
     )
     sorter = Sorter(config)
     resolved = sorter.resolve(
@@ -243,9 +277,9 @@ def test_separate_formats_video(tmp_path):
     assert resolved.filename_template == "Song.mkv"
 
 
-def test_separate_formats_opus(tmp_path):
+def test_subfolder_formats_opus(tmp_path):
     config = FakeConfig(
-        {"download_folder": str(tmp_path), "separate_formats": True}
+        {"download_folder": str(tmp_path), "subfolder_formats": True}
     )
     sorter = Sorter(config)
     resolved = sorter.resolve(make_job(audio_format=AudioFormat.OPUS))
@@ -259,7 +293,7 @@ def test_no_overwrite_adds_suffix(tmp_path):
         {
             "download_folder": str(tmp_path),
             "overwrite": "no_overwrite",
-            "separate_formats": False,
+            "subfolder_formats": False,
         }
     )
     sorter = Sorter(config)
@@ -273,7 +307,7 @@ def test_continue_keeps_filename(tmp_path):
         {
             "download_folder": str(tmp_path),
             "overwrite": "continue",
-            "separate_formats": False,
+            "subfolder_formats": False,
         }
     )
     sorter = Sorter(config)
@@ -287,7 +321,7 @@ def test_overwrite_keeps_filename(tmp_path):
         {
             "download_folder": str(tmp_path),
             "overwrite": "overwrite",
-            "separate_formats": False,
+            "subfolder_formats": False,
         }
     )
     sorter = Sorter(config)
@@ -329,7 +363,7 @@ def test_resolve_does_not_mutate_original(base_config):
 def test_unknown_year(tmp_path, base_config):
     sorter = Sorter(base_config)
     resolved = sorter.resolve(make_job(release_type=ReleaseType.ALBUM, album="Album"))
-    assert resolved.output_dir == str(tmp_path / "Artist" / "Albums" / "Unknown Year - Album")
+    assert resolved.output_dir == str(tmp_path / "Artist" / "Unknown Year - Album")
 
 
 def test_missing_track_number_defaults_to_01(tmp_path, base_config):
@@ -340,9 +374,9 @@ def test_missing_track_number_defaults_to_01(tmp_path, base_config):
     assert resolved.filename_template == "01 - Song.mp3"
 
 
-def test_default_separate_formats_true_from_defaults(tmp_path):
+def test_default_subfolder_formats_true_from_defaults(tmp_path):
     config = FakeConfig({"download_folder": str(tmp_path)})
-    assert config.get("separate_formats") is True
+    assert config.get("subfolder_formats") is True
     sorter = Sorter(config)
     resolved = sorter.resolve(make_job())
     assert resolved.output_dir == str(tmp_path / "mp3")
@@ -352,7 +386,7 @@ def test_artist_folder_article_to_end(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "separate_formats": False,
+            "subfolder_formats": False,
             "folder_article_to_end": True,
         }
     )
@@ -366,7 +400,7 @@ def test_artist_folder_article_to_end(tmp_path):
     )
     resolved = sorter.resolve(job)
     assert resolved.output_dir == str(
-        tmp_path / "Toasters, The" / "Albums" / "2021 - The Album"
+        tmp_path / "Toasters, The" / "2021 - The Album"
     )
     assert resolved.filename_template == "01 - Song.mp3"
 
@@ -381,7 +415,7 @@ def test_article_to_end_off_by_default(tmp_path, base_config):
     )
     resolved = sorter.resolve(job)
     assert resolved.output_dir == str(
-        tmp_path / "The Toasters" / "Albums" / "2021 - Album"
+        tmp_path / "The Toasters" / "2021 - Album"
     )
 
 
@@ -389,7 +423,7 @@ def test_article_to_end_ignores_various(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "separate_formats": False,
+            "subfolder_formats": False,
             "folder_article_to_end": True,
         }
     )
@@ -407,7 +441,7 @@ def test_no_overwrite_hash_fallback_past_cap(tmp_path, monkeypatch):
         {
             "download_folder": str(tmp_path),
             "overwrite": "no_overwrite",
-            "separate_formats": False,
+            "subfolder_formats": False,
         }
     )
     sorter = Sorter(config)

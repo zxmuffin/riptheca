@@ -25,6 +25,13 @@ _TYPE_FOLDERS = {
     ReleaseType.EP: "EPs",
 }
 
+# Folder level for a release type is switched by its own config key.
+_TYPE_FOLDER_KEYS = {
+    ReleaseType.ALBUM: "subfolder_albums",
+    ReleaseType.EP: "subfolder_eps",
+    ReleaseType.SINGLE: "subfolder_singles",
+}
+
 _FORBIDDEN_MAP = (
     ("<", "\uff1c"),
     (">", "\uff1e"),
@@ -62,7 +69,9 @@ class Sorter(ISorter):
                 str(self.config.get("download_folder", "downloads"))
             )
         )
-        if self.config.get("separate_formats", True):
+        if self.config.get(
+            "subfolder_formats", DEFAULTS["subfolder_formats"]
+        ):
             base = base / self._format_subfolder(job)
 
         ext = self._get_extension(job)
@@ -85,7 +94,8 @@ class Sorter(ISorter):
             album = clean(job.album or "Unknown Album")
             year = str(job.year) if job.year else "Unknown Year"
             folder = base / clean(primary_artist)
-            if self.config.get("separate_release_types", True):
+            folder_key = _TYPE_FOLDER_KEYS[job.release_type]
+            if self.config.get(folder_key, DEFAULTS[folder_key]):
                 folder = folder / _TYPE_FOLDERS[job.release_type]
             folder = folder / f"{year} - {album}"
             prefix: str | None = self._format_track(job)

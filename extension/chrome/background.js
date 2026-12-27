@@ -74,6 +74,20 @@ const VIDEO_SORTS = [
 
 const AUDIO_FORMATS = ["mp3", "opus"];
 
+// Artist catalog pages on YouTube Music (ADR 0018): the extended
+// audio submenus appear on the page background only.
+const ARTIST_URL_PATTERNS = [
+  "*://music.youtube.com/@*",
+  "*://music.youtube.com/channel/*",
+  "*://music.youtube.com/browse/MPADUC*",
+];
+
+const RELEASE_FILTERS = [
+  { id: "album", title: "Albums only" },
+  { id: "ep", title: "EPs only" },
+  { id: "single", title: "Singles only" },
+];
+
 async function isServerAvailable() {
   try {
     const resp = await fetch(SERVER_URL + "/test", { method: "POST" });
@@ -105,7 +119,9 @@ async function getContextArtist(tabId, tabUrl) {
   }
 }
 
-async function sendDownload(url, mode, quality, videoSort, tabId, tabUrl) {
+async function sendDownload(
+  url, mode, quality, videoSort, tabId, tabUrl, releaseFilter
+) {
   if (!(await isServerAvailable())) {
     console.error("[!] Riptheca server is not running");
     announce("Riptheca server is not running. Start Riptheca and try again.");
@@ -115,6 +131,9 @@ async function sendDownload(url, mode, quality, videoSort, tabId, tabUrl) {
   const body = { url, mode, quality };
   if (videoSort) {
     body.video_sort = videoSort;
+  }
+  if (releaseFilter) {
+    body.release_filter = releaseFilter;
   }
 
   if (tabId !== undefined && tabUrl) {
@@ -132,18 +151,21 @@ async function sendDownload(url, mode, quality, videoSort, tabId, tabUrl) {
     });
     if (response.ok) {
       const payload = await response.json();
+      const filter = RELEASE_FILTERS.find((f) => f.id === releaseFilter);
+      const label = filter ? ", " + filter.title : "";
       console.log(
         "[+] Riptheca accepted: " +
           mode +
           "/" +
           quality +
+          label +
           " " +
           url +
           " (task " +
           payload.task_id +
           ")"
       );
-      announce("Added to queue (" + mode + "/" + quality + ")");
+      announce("Added to queue (" + mode + "/" + quality + label + ")");
     } else {
       const detail = await describeRejection(response);
       console.error("[!] Riptheca error:", detail);
@@ -198,6 +220,33 @@ async function createMenus() {
       contexts: ["link", "page"],
     });
   }
+
+  // Artist-catalog submenus: page background only, artist pages only.
+  await browserApi.contextMenus.create({
+    id: "riptheca-choice-separator",
+    type: "separator",
+    parentId: parent,
+    contexts: ["page"],
+    documentUrlPatterns: ARTIST_URL_PATTERNS,
+  });
+  for (const format of AUDIO_FORMATS) {
+    const choiceId = "riptheca-choice-" + format;
+    await browserApi.contextMenus.create({
+      id: choiceId,
+      title: "Audio of choice (" + format + ")",
+      parentId: parent,
+      contexts: ["page"],
+      documentUrlPatterns: ARTIST_URL_PATTERNS,
+    });
+    for (const filter of RELEASE_FILTERS) {
+      await browserApi.contextMenus.create({
+        id: choiceId + "-" + filter.id,
+        title: filter.title,
+        parentId: choiceId,
+        contexts: ["page"],
+      });
+    }
+  }
 }
 
 browserApi.runtime.onInstalled.addListener(createMenus);
@@ -228,6 +277,25 @@ browserApi.contextMenus.onClicked.addListener(async (info, tab) => {
       sort ? sort.sort : null,
       tabId,
       tabUrl
+    );
+    return;
+  }
+
+  if (itemId.startsWith("riptheca-choice-")) {
+    const filter = RELEASE_FILTERS.find(
+      (f) => itemId.endsWith("-" + f.id)
+    );
+    const format = AUDIO_FORMATS.find(
+      (f) => itemId.startsWith("riptheca-choice-" + f)
+    );
+    await sendDownload(
+      tabUrl || url,
+      "audio",
+      format || "mp3",
+      null,
+      tabId,
+      tabUrl,
+      filter ? filter.id : null
     );
     return;
   }

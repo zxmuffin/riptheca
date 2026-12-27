@@ -329,6 +329,30 @@ def test_create_dedups_only_matching_config():
     assert len(registry.snapshot()) == 3
 
 
+def test_create_dedups_release_filter_separately():
+    registry = TaskRegistry()
+    ep = registry.create("url1", "audio", "mp3", release_filter="ep")
+    single = registry.create(
+        "url1", "audio", "mp3", release_filter="single"
+    )
+    unfiltered = registry.create("url1", "audio", "mp3")
+    again = registry.create("url1", "audio", "mp3", release_filter="ep")
+
+    assert ep.id != single.id
+    assert ep.id != unfiltered.id
+    assert again.id == ep.id
+    assert len(registry.snapshot()) == 3
+
+
+def test_release_key_released_per_filter():
+    registry = TaskRegistry()
+    ep = registry.create("url1", "audio", "mp3", release_filter="ep")
+    registry.mark_completed(ep.id)
+    fresh = registry.create("url1", "audio", "mp3", release_filter="ep")
+
+    assert fresh.id != ep.id
+
+
 def test_create_dedup_key_is_case_insensitive():
     registry = TaskRegistry()
     first = registry.create("url1", "Audio", "MP3")

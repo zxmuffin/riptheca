@@ -22,7 +22,7 @@ def _make_manager(tmp_path: Path, content: str | None = None) -> ConfigManager:
 
 
 def test_defaults_count_and_types():
-    assert len(DEFAULTS) == 73
+    assert len(DEFAULTS) == 72
     strings = sum(isinstance(v, str) for v in DEFAULTS.values())
     booleans = sum(isinstance(v, bool) for v in DEFAULTS.values())
     floats = sum(
@@ -31,13 +31,13 @@ def test_defaults_count_and_types():
     ints = sum(
         isinstance(v, int) and not isinstance(v, bool) for v in DEFAULTS.values()
     )
-    assert (strings, booleans, floats, ints) == (14, 26, 2, 31)
-    assert len(VISIBLE_KEYS) == 37
+    assert (strings, booleans, floats, ints) == (14, 25, 2, 31)
+    assert len(VISIBLE_KEYS) == 36
     assert len(EXTENDED_KEYS) == 36
-    assert DEFAULTS["separate_release_types"] is True
-    assert DEFAULTS["batch_get_albums"] is True
-    assert DEFAULTS["batch_get_eps"] is True
-    assert DEFAULTS["batch_get_singles"] is True
+    assert DEFAULTS["subfolder_formats"] is True
+    assert DEFAULTS["subfolder_albums"] is False
+    assert DEFAULTS["subfolder_eps"] is True
+    assert DEFAULTS["subfolder_singles"] is True
     assert DEFAULTS["download_burst_minutes"] == 10
     assert DEFAULTS["release_group_window"] == 2
     assert DEFAULTS["audio_sleep_requests"] == 0.5

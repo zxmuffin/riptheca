@@ -23,8 +23,8 @@ I wanted a one-click way to download an entire YouTube Music artist page into a 
 Browser ──▶ Riptheca (127.0.0.1:5000) ──▶ yt-dlp · ffmpeg · node · ytmusicapi
             │
             ▼
-            <Artist>/<Albums|Singles & EP>/<Year> - <Album>/01 - Track.mp3
-            (separate_release_types=false: <Artist>/<Year> - <Album>/01 - Track.mp3)
+            <Artist>/<Year> - <Album>/01 - Track.mp3
+            (EPs/Singles under <Artist>/EPs|Singles/; subfolder_albums=true adds <Artist>/Albums/)
 ```
 
 ![Riptheca window](screenshot.png)
@@ -33,7 +33,7 @@ Browser ──▶ Riptheca (127.0.0.1:5000) ──▶ yt-dlp · ffmpeg · node �
 
 - **One right-click.** A video, a single track, an album, a playlist or a whole artist catalog — straight from the browser context menu.
 - **Whole catalogs.** On a YouTube Music artist page Riptheca resolves every album and single and queues them all in one go — not just the link you right-clicked.
-- **A real library.** Music is filed as `Artist / Albums / 2021 - Album / 01 - Track.mp3`, with one `cover.png` per release.
+- **A real library.** Music is filed as `Artist / 2021 - Album / 01 - Track.mp3`, with `EPs/` and `Singles/` folders for those release types and one `cover.png` per release.
 - **Quality, your way.** Pick a ceiling (`BESTp`…`144p`) and rank formats by compression, bitrate or FPS; video is remuxed to `mkv`, `mp4` or `webm`.
 - **Player-friendly files.** ID3/Opus tags, artist sort tags, embedded covers (mp3/opus), 1:1 cover crop, embedded video chapters.
 - **37 settings in a text file.** `config.cfg` next to the exe is plain `key=value` you edit by hand; `extend_config=true` unlocks 36 more (timeouts, caches, pools, pauses, pacing).
@@ -98,9 +98,9 @@ SHIFT + Right-click → **Riptheca** → **Audio** → `mp3` or `opus`.
 ### Full artist catalog
 
 1. Open the artist page on YouTube Music (for example, `music.youtube.com/@artist`).
-2. SHIFT + Right-click anywhere → **Riptheca** → **Audio** → `mp3` or `opus`.
+2. SHIFT + Right-click on an empty spot of the page → **Riptheca** → **Audio of choice** → `mp3` or `opus` → **Albums only**, **EPs only** or **Singles only**.
 
-Riptheca gathers the artist's albums and singles and queues them for download.
+`Audio of choice` appears on YouTube Music artist pages only and only on the page background — a right-click on a link or a cover gives the ordinary **Audio** entry. It queues just the chosen release type; the ordinary **Audio** entry on the artist page queues every release type. The choice is made per click and is not stored in the config.
 
 ## Where files are saved
 
@@ -108,19 +108,22 @@ By default, files go under `download_folder` (`~/Downloads`, typically `C:\Users
 
 ```
 <download_folder>/
-  mp3/                          (if separate_formats=true)
+  mp3/                          (if subfolder_formats=true)
     <Artist>/
-      <Albums|Singles & EP>/      (if separate_release_types=true)
-        <Year> - <Album>/
-          01 - Track.mp3
-          02 - Track.mp3
-          cover.png
+      <Year> - <Album>/           (albums: subfolder_albums=false by default)
+        01 - Track.mp3
+        02 - Track.mp3
+        cover.png
+      EPs/                        (if subfolder_eps=true)
+        2019 - Short/
+      Singles/                    (if subfolder_singles=true)
+        2020 - Hit/
   <Playlist Name>/              (regular YouTube playlist)
     2021.08.10 - Video.mp4
     2021.09.12 - Video.mp4
 ```
 
-YouTube Music releases are grouped by artist, release type, and year (`separate_release_types=false` drops the release-type level, so every release type lands directly in the artist folder). Regular playlists get their own folder, standalone files land directly in `download_folder`, and each release gets one `cover.png`. Video channel uploads and standalone videos carry no number in the name — YouTube playlists use the publication date instead, and only YouTube Music playlists keep `01 - `, `02 - ` numbering.
+YouTube Music releases are grouped by artist and year; EPs and singles get their own `EPs/` / `Singles/` folder inside the artist folder (`subfolder_eps`, `subfolder_singles`), while albums sit directly in it (`subfolder_albums=false` by default — set it to `true` for an `Albums/` level). Regular playlists get their own folder, standalone files land directly in `download_folder`, and each release gets one `cover.png`. Video channel uploads and standalone videos carry no number in the name — YouTube playlists use the publication date instead, and only YouTube Music playlists keep `01 - `, `02 - ` numbering.
 
 If a file is already in the folder, Riptheca does not download it again: a file whose name matches the new name without its number or date prefix is renamed to the current name, and the panel reports `N already on disk, M new`.
 
@@ -141,14 +144,13 @@ Keys below follow the order in the default `config.cfg`.
 
 ### Paths and layout
 
-- **`batch_get_albums`** — download albums when you open a YouTube Music artist page (default `true`). Set to `false` to skip every album; a link to one album or playlist still downloads.
-- **`batch_get_eps`** — download EPs found on an artist page (default `true`). Set to `false` to skip them.
-- **`batch_get_singles`** — download singles found on an artist page (default `true`). Set to `false` to skip them.
 - **`download_folder`** — base folder for downloads (default `~/Downloads`). Set something like `D:\Music` to separate your library.
 - **`overwrite`** — behavior for existing files: `continue` resumes partial downloads (default), `overwrite` replaces them, and `no_overwrite` saves a new copy with a suffix `_1`, `_2`, and so on.
 - **`overwrite_broken`** — when a downloaded file fails the integrity check, re-download it once with overwrite (default `true`). Set to `false` to keep the file as is and only report the failure.
-- **`separate_formats`** — sort files into `mp3/`, `opus/`, and `video/` folders (default `true`). Set to `false` to keep the artist layout without format folders.
-- **`separate_release_types`** — split releases into `Albums/`, `EPs/` and `Singles/` subfolders inside the artist folder (default `true`). Set to `false` to keep every release type directly in the artist folder.
+- **`subfolder_formats`** — sort files into `mp3/`, `opus/`, and `video/` folders (default `true`). Set to `false` to keep the artist layout without format folders.
+- **`subfolder_albums`** — put albums into an `Albums/` subfolder inside the artist folder (default `false`: albums sit directly in the artist folder). The `<Year> - <Album>` folder exists either way.
+- **`subfolder_eps`** — put EPs into an `EPs/` subfolder inside the artist folder (default `true`). Set to `false` to keep them directly in the artist folder.
+- **`subfolder_singles`** — put singles into a `Singles/` subfolder inside the artist folder (default `true`). Set to `false` to keep them directly in the artist folder.
 
 ### Video
 

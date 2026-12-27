@@ -242,6 +242,60 @@ def test_download_invalid_video_sort():
     assert response.get_json()["error"] == "Invalid video_sort: garbage"
 
 
+def test_download_invalid_release_filter():
+    response = _make_server().app.test_client().post(
+        "/download",
+        json={
+            "url": "https://www.youtube.com/watch?v=x",
+            "release_filter": "garbage",
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Invalid release_filter: garbage"
+
+
+def test_download_rejects_non_string_release_filter():
+    response = _make_server().app.test_client().post(
+        "/download",
+        json={
+            "url": "https://www.youtube.com/watch?v=x",
+            "release_filter": ["ep"],
+        },
+    )
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"url": "https://www.youtube.com/watch?v=x"},
+        {"url": "https://www.youtube.com/watch?v=x", "release_filter": "album"},
+        {"url": "https://www.youtube.com/watch?v=x", "release_filter": "EP"},
+        {"url": "https://www.youtube.com/watch?v=x", "release_filter": None},
+    ],
+)
+def test_download_valid_release_filter(payload):
+    response = _make_server().app.test_client().post(
+        "/download", json=payload
+    )
+    assert response.status_code == 202
+
+
+def test_download_release_filter_reaches_queued_session_record(tmp_path):
+    server = _make_server()
+    server._session_path = str(tmp_path / "session_state.json")
+    response = server.app.test_client().post(
+        "/download",
+        json={
+            "url": "https://music.youtube.com/@korn",
+            "release_filter": "ep",
+        },
+    )
+    assert response.status_code == 202
+    loaded = server._session.load()
+    assert loaded[0]["release_filter"] == "ep"
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -296,7 +350,7 @@ def test_download_forwards_context_artist_to_worker():
 
     assert response.status_code == 202
     args = server._resolve_executor.submit.call_args.args
-    assert args[-1] == "Scriptz"
+    assert args[-2] == "Scriptz"
 
 
 def test_download_blank_context_artist_becomes_none():
@@ -307,7 +361,7 @@ def test_download_blank_context_artist_becomes_none():
 
     assert response.status_code == 202
     args = server._resolve_executor.submit.call_args.args
-    assert args[-1] is None
+    assert args[-2] is None
 
 
 def test_run_task_passes_context_artist_to_resolver():
@@ -3290,7 +3344,9 @@ def test_flush_pending_tasks_persists_remainder_fields(tmp_path, mocker):
     server._exit_prompt()
     assert len(server._pending_tasks) == 2
 
-    def fake_submit(url, mode, quality, video_sort, context_artist):
+    def fake_submit(
+        url, mode, quality, video_sort, context_artist, release_filter=None
+    ):
         server._shutdown_event.set()
 
     mocker.patch.object(
@@ -3892,7 +3948,9 @@ def test_flush_pending_tasks_persists_remainder_on_shutdown(
 
     submitted = []
 
-    def fake_submit(url, mode, quality, video_sort, context_artist):
+    def fake_submit(
+        url, mode, quality, video_sort, context_artist, release_filter=None
+    ):
         submitted.append(url)
         server._shutdown_event.set()
 

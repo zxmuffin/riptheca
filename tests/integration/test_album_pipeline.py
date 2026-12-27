@@ -31,7 +31,6 @@ def _album_dir(pipeline):
         Path(pipeline["tmp_dirs"]["download"])
         / "mp3"
         / "Test Artist"
-        / "Albums"
         / "2021 - Test Album"
     )
 

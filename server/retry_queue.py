@@ -38,7 +38,7 @@ def _load_category(raw) -> FailureCategory:
 
 
 def _retry_key(job_dump: dict) -> tuple:
-    """Dedup key: url, mode, quality, artist, album, release type."""
+    """Dedup key: url, mode, quality, artist, album, type, filter."""
     quality = (
         job_dump.get("video_quality")
         or job_dump.get("audio_format")
@@ -51,6 +51,7 @@ def _retry_key(job_dump: dict) -> tuple:
         str(job_dump.get("context_artist") or ""),
         str(job_dump.get("album") or ""),
         str(job_dump.get("release_type") or ""),
+        str(job_dump.get("release_filter") or ""),
     )
 
 

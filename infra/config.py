@@ -21,16 +21,16 @@ _VALID_REMUX = frozenset({"mkv", "mp4", "webm"})
 
 DEFAULTS: Dict[str, Any] = {
     # Paths and layout
-    # artist page: release types fetched by the batch_get_* keys
-    "batch_get_albums": True,
-    "batch_get_eps": True,
-    "batch_get_singles": True,
     "download_folder": "~/Downloads",
     "overwrite": "continue",
     "overwrite_broken": True,
-    "separate_formats": True,
-    # artist page: keep the Albums/EPs/Singles subfolder (false — flat)
-    "separate_release_types": True,
+    # subfolder_formats is the mp3/opus/video level above the artist
+    # folder; the other three are the Albums/EPs/Singles level inside
+    # it (default: EPs and singles nested, albums flat)
+    "subfolder_formats": True,
+    "subfolder_albums": False,
+    "subfolder_eps": True,
+    "subfolder_singles": True,
     # Video
     "video_remux": "mkv",
     # Names and metadata
@@ -131,14 +131,13 @@ SCHEMA: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Paths and layout",
         (
-            "batch_get_albums",
-            "batch_get_eps",
-            "batch_get_singles",
             "download_folder",
             "overwrite",
             "overwrite_broken",
-            "separate_formats",
-            "separate_release_types",
+            "subfolder_formats",
+            "subfolder_albums",
+            "subfolder_eps",
+            "subfolder_singles",
         ),
     ),
     ("Video", ("video_remux",)),
