@@ -48,7 +48,7 @@ def config(tmp_dirs):
             "debug": False,
             # Keep the transient-failure backoff out of the test wall
             # clock: the default 8s matches wait_for_task's 8s budget.
-            "retry_403_sleep_seconds": 0.05,
+            "job_retry_sleep_seconds": 0,
         },
         path=tmp_dirs["tmp"] / "config.cfg",
     )
@@ -71,8 +71,16 @@ def pipeline(config, tmp_dirs, mocker):
     )
     sorter = Sorter(config)
     downloader = YTDLPDownloader(
-        bin_dir=tmp_dirs["bin_dir"], config=config, sleep_fn=lambda _x: None
+        bin_dir=tmp_dirs["bin_dir"],
+        config=config,
+        sleep_fn=lambda _x: None,
+        integrity_index_path=str(
+            tmp_dirs["tmp"] / "integrity_index.json"
+        ),
     )
+    # The inline integrity check would run real ffprobe/ffmpeg over the
+    # faked media bytes and placeholder binaries: stub it out.
+    mocker.patch("infra.integrity.check_file", return_value=[])
     injector = MetadataInjector()
     thumbnails = ThumbnailManager(config, cache_dir=tmp_dirs["cache"])
     post_processor = PostProcessor(
@@ -85,6 +93,7 @@ def pipeline(config, tmp_dirs, mocker):
         config=config,
         progress=NullReporter(),
         post_processor=post_processor,
+        integrity_index_path=tmp_dirs["tmp"] / "integrity_index.json",
     )
     # Isolate the retry queue: never touch app_dir/retry_candidates.json.
     server._retry_path = str(tmp_dirs["tmp"] / "retry_candidates.json")

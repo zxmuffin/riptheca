@@ -150,7 +150,7 @@ class RetryQueue:
                         type(exc).__name__,
                     )
                 continue
-            if not _is_track_url(job.url):
+            if not job.resolve_failed and not _is_track_url(job.url):
                 if not suppress_warnings:
                     logger.warning(
                         "retry_candidates: dropped non-track URL %s",

@@ -24,7 +24,7 @@ from infra import themes as theme
 from infra.binaries import binary_name
 from infra import ytdlp_cli
 from infra.atomic import replace_with_retry
-from infra.config import read_float, read_int
+from infra.config import read_float
 from infra.retry import is_transient_http, retry_call
 from infra.version import APP_NAME, APP_VERSION
 from infra.setup_screen import (
@@ -45,6 +45,11 @@ YTDLP_RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
 YTDLP_SUMS_URL = f"{YTDLP_RELEASE_URL}/SHA2-256SUMS"
 DOWNLOAD_TIMEOUT = 60
 _INTERVAL_DEFAULT_HOURS = 24
+# Component bootstrap retry/timeout constants (ADR 0013):
+# internal, not user-configurable.
+_DOWNLOAD_RETRY_ATTEMPTS = 3
+_DOWNLOAD_RETRY_SLEEP_SECONDS = 2.0
+_COMPONENT_CHECKSUM_TIMEOUT = 30.0
 _DEFAULT_SETUP_HEADER = (
     f"{APP_NAME} v{APP_VERSION} | Preparing components…"
 )
@@ -316,22 +321,13 @@ class Updater:
 
     # -- retry / atomic helpers ------------------------------------
     def _download_retry_attempts(self) -> int:
-        return read_int(
-            self.config, "download_retry_attempts", 3,
-            minimum=1, maximum=5,
-        )
+        return _DOWNLOAD_RETRY_ATTEMPTS
 
     def _download_retry_sleep_seconds(self) -> float:
-        return read_float(
-            self.config, "download_retry_sleep_seconds", 2.0,
-            minimum=0.0, maximum=60.0,
-        )
+        return _DOWNLOAD_RETRY_SLEEP_SECONDS
 
     def _component_checksum_timeout(self) -> float:
-        return read_float(
-            self.config, "component_checksum_timeout", 30.0,
-            minimum=1.0, maximum=300.0,
-        )
+        return _COMPONENT_CHECKSUM_TIMEOUT
 
     @staticmethod
     def _atomic_replace(
@@ -353,7 +349,7 @@ class Updater:
 
     def _cleanup_stale_staging(self) -> None:
         """Remove staging files left by an interrupted download."""
-        for pattern in (".*.tmp", "*.update.*"):
+        for pattern in (".*.tmp", ".*.tmp.exe", "*.update.*"):
             for stale in self.bin_dir.glob(pattern):
                 try:
                     stale.unlink()
@@ -477,6 +473,43 @@ class Updater:
             )
             return None
 
+    @classmethod
+    def _fetch_node_sums(
+        cls, lts: str, asset_name: str, timeout: float = 15,
+    ) -> Optional[str]:
+        sums_url = f"https://nodejs.org/dist/{lts}/SHASUMS256.txt"
+        req = urllib.request.Request(
+            sums_url, headers={"User-Agent": "Riptheca/3.0"}
+        )
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                text = resp.read().decode("utf-8")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to fetch node.js checksums: %s", exc)
+            return None
+        return cls._parse_sums(text).get(asset_name)
+
+    def _fetch_node_sums_retry(
+        self, lts: str, asset_name: str
+    ) -> Optional[str]:
+        timeout = self._component_checksum_timeout()
+        attempts = self._download_retry_attempts()
+        delay = self._download_retry_sleep_seconds()
+        try:
+            return retry_call(
+                lambda: self._fetch_node_sums(
+                    lts, asset_name, timeout=timeout
+                ),
+                attempts=attempts,
+                base_delay=delay,
+                retry_if=is_transient_http,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to fetch node.js checksums after retries: %s", exc
+            )
+            return None
+
     def _install_ffmpeg(self) -> None:
         if sys.platform != "win32":
             raise RuntimeError(
@@ -550,7 +583,7 @@ class Updater:
                         if info.filename.endswith(suffix):
                             tmp = self.bin_dir / (
                                 f".{out_name}."
-                                f"{uuid.uuid4().hex[:8]}.tmp"
+                                f"{uuid.uuid4().hex[:8]}.tmp.exe"
                             )
                             tmp.write_bytes(zf.read(info))
                             staged[out_name] = tmp
@@ -559,6 +592,11 @@ class Updater:
                 raise RuntimeError(
                     "archive is missing " + ", ".join(missing)
                 )
+            for out_name, tmp in staged.items():
+                if not self._validate_ffmpeg_binary(tmp):
+                    raise RuntimeError(
+                        f"Downloaded {out_name} failed validation"
+                    )
             for out_name, tmp in staged.items():
                 self._atomic_replace(tmp, self.bin_dir / out_name)
         finally:
@@ -571,6 +609,7 @@ class Updater:
                 "node.js auto-install is supported on Windows only; "
                 "place node into bin/ manually"
             )
+        lts = "v22.11.0"
         try:
             with urlopen(
                 "https://nodejs.org/dist/index.json", timeout=10
@@ -579,31 +618,41 @@ class Updater:
             lts = next(
                 v["version"] for v in versions if v.get("lts")
             )
-            url = f"https://nodejs.org/dist/{lts}/node-{lts}-win-x64.zip"
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "node version lookup failed (%s); pinning v22.11.0", exc,
             )
-            url = (
-                "https://nodejs.org/dist/v22.11.0/"
-                "node-v22.11.0-win-x64.zip"
-            )
+        asset = f"node-{lts}-win-x64.zip"
+        url = f"https://nodejs.org/dist/{lts}/{asset}"
+        expected = self._fetch_node_sums_retry(lts, asset)
+        if not expected:
+            raise RuntimeError("Checksum list unavailable for node.js")
         zip_path = self.bin_dir / "_node.zip"
         self._download_with_retry(url, zip_path, label="node.js")
-        extracted = False
+        self._verify_sha256(zip_path, expected, label="node.js")
+        out_name = binary_name("node")
+        tmp: Optional[Path] = None
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 for info in zf.infolist():
                     if info.filename.endswith("node.exe"):
-                        (self.bin_dir / "node.exe").write_bytes(
-                            zf.read(info)
+                        tmp = self.bin_dir / (
+                            f".{out_name}."
+                            f"{uuid.uuid4().hex[:8]}.tmp.exe"
                         )
-                        extracted = True
+                        tmp.write_bytes(zf.read(info))
                         break
+            if tmp is None:
+                raise RuntimeError("node.exe not found in archive")
+            if not self._validate_node(tmp):
+                raise RuntimeError(
+                    "Downloaded node.exe failed validation"
+                )
+            self._atomic_replace(tmp, self.bin_dir / out_name)
         finally:
             zip_path.unlink(missing_ok=True)
-        if not extracted:
-            raise RuntimeError("node.exe not found in archive")
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     @staticmethod
     def _validate_ytdlp(exe: Path) -> bool:
@@ -618,6 +667,34 @@ class Updater:
         try:
             proc = subprocess.run(
                 args,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return proc.returncode == 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _validate_node(exe: Path) -> bool:
+        """Verify a downloaded node.js binary runs."""
+        try:
+            proc = subprocess.run(
+                [str(exe), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return proc.returncode == 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _validate_ffmpeg_binary(exe: Path) -> bool:
+        """Verify a downloaded ffmpeg/ffprobe binary runs."""
+        try:
+            proc = subprocess.run(
+                [str(exe), "-version"],
                 capture_output=True,
                 text=True,
                 timeout=15,

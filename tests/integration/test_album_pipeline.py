@@ -85,7 +85,7 @@ def test_album_no_overwrite_collision(pipeline, mocker):
 
 
 def test_album_embed_thumbnail_false(pipeline, mocker):
-    pipeline["config"].set("embed_thumbnail_mp3", False)
+    pipeline["config"].set("music_embed_thumbnail_mp3", False)
     _setup_album(pipeline)
     install_popen(mocker)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from mutagen import MutagenError
 
 from core.interfaces import IConfig
 from core.models import AudioFormat, DownloadJob, DownloadMode
@@ -61,3 +62,24 @@ def test_inject_value_error_still_propagates(mocker):
 
     with pytest.raises(ValueError):
         processor.process("song.mp3", make_job(), set())
+
+
+def test_inject_mutagen_error_becomes_warning(mocker, caplog):
+    processor, injector, thumbnails = make_processor(mocker)
+    injector.inject.side_effect = MutagenError("corrupt tags")
+
+    with caplog.at_level("WARNING"):
+        processor.process("song.mp3", make_job(), set())
+
+    assert "Cannot write metadata into" in caplog.text
+    thumbnails.embed_into_file.assert_called_once_with("song.mp3", b"thumb")
+
+
+def test_embed_mutagen_error_becomes_warning(mocker, caplog):
+    processor, _injector, thumbnails = make_processor(mocker)
+    thumbnails.embed_into_file.side_effect = MutagenError("corrupt tags")
+
+    with caplog.at_level("WARNING"):
+        processor.process("song.mp3", make_job(), set())
+
+    assert "Cannot embed thumbnail into" in caplog.text

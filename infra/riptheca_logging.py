@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def _make_handler(path: Path, formatter: logging.Formatter) -> RotatingFileHandl
 
 
 def _has_file_handler(logger: logging.Logger, path: str | Path) -> bool:
-    target = Path(path)
+    target = Path(os.path.abspath(str(path)))
     for handler in logger.handlers:
         if isinstance(handler, RotatingFileHandler):
             if Path(handler.baseFilename) == target:

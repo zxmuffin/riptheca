@@ -7,8 +7,6 @@ import logging
 import os
 import signal
 import sys
-import threading
-import time
 import traceback
 from typing import Callable
 
@@ -21,7 +19,6 @@ from infra import single_instance
 from infra import themes as theme
 from infra.config import (
     ConfigManager,
-    HARD_MAX_CONCURRENT_DOWNLOADS,
     peek_flags,
     read_int,
 )
@@ -36,6 +33,7 @@ from resolvers.ytdlp_resolver import YTDLPResolver
 from resolvers.ytmusic_client import create_ytmusic_client
 from resolvers.ytmusic_resolver import YTMusicResolver
 from sorter.sorter import Sorter
+from downloader import pacing_profiles as pacing
 from downloader.ytdlp_downloader import YTDLPDownloader
 from postprocessing.metadata_injector import MetadataInjector
 from postprocessing.thumbnail_manager import ThumbnailManager
@@ -94,22 +92,23 @@ def open_download_folder(
     )
     if not folder or not os.path.isdir(folder):
         progress.log(
-            "warning", f"Download folder not found: {folder}"
+            "warning",
+            f"The download folder doesn't exist: {folder}",
         )
         return False
     opener = getattr(os, "startfile", None)
     if opener is None:
         progress.log(
             "warning",
-            "Opening the download folder is only supported "
-            "on Windows",
+            "Opening the download folder only works on Windows",
         )
         return False
     try:
         opener(folder)
     except OSError as exc:
         progress.log(
-            "warning", f"Could not open download folder: {exc}"
+            "warning",
+            f"Couldn't open the download folder: {exc}",
         )
         return False
     return True
@@ -151,8 +150,8 @@ def prepare_download_folder(
         config.set("download_folder", default_folder, save=False)
         return default_folder, (
             "warning",
-            f"Cannot create download folder {folder}: {exc}. "
-            f"Falling back to {default_folder}.",
+            f"Couldn't create the download folder {folder}: "
+            f"{exc}. Using {default_folder} instead.",
         )
     if existed:
         return folder, None
@@ -219,9 +218,9 @@ def main() -> int:
 
     flags = peek_flags()
     if flags["clean_logs_on_start"]:
-        clear_logs(log_dir=".")
+        clear_logs(log_dir="logs")
     log_level = logging.DEBUG if flags["debug"] else logging.INFO
-    log_path = setup_logging(log_dir=".", level=log_level)
+    log_path = setup_logging(log_dir="logs", level=log_level)
     config = ConfigManager()
     if bool(config.get("debug")) != flags["debug"]:
         logging.getLogger().setLevel(
@@ -296,7 +295,13 @@ def main() -> int:
         ),
         (
             theme.INIT_LINE3_STYLE,
-            "Press F10 to quit",
+            "Press F4/F5 to cycle through download pacing profiles "
+            "(low / medium / high / config)",
+        ),
+        (
+            theme.INIT_LINE3_STYLE,
+            "Press F6/F7 to run an audio/video integrity scan "
+            "in the download folder",
         ),
         Text(""),
     ]
@@ -318,6 +323,11 @@ def main() -> int:
     resolver = Router(
         ytmusic_resolver=ytmusic_resolver,
         ytdlp_resolver=ytdlp_resolver,
+        cache_dir=".cache",
+        cache_ttl_seconds=read_int(
+            config, "cache_resolve_ttl_minutes", 10, minimum=0
+        )
+        * 60,
     )
     sorter = Sorter(config)
     downloader = YTDLPDownloader(
@@ -350,78 +360,21 @@ def main() -> int:
         "f3", "F3 Pause", toggle_pause, priority=30
     )
 
-    last_change = {"at": 0.0}
-    pending_lock = threading.Lock()
-    pending = {"value": None, "timer": None}
-
-    def flush_concurrency() -> None:
-        with pending_lock:
-            value = pending["value"]
-            pending["value"] = None
-            pending["timer"] = None
-        if value is None:
-            return
-        try:
-            config.flush()
-        except OSError as exc:
-            progress.log(
-                "warning",
-                "Could not persist "
-                f"max_concurrent_downloads: {exc}",
-            )
-            return
-        progress.log(
-            "milestone",
-            "The number of concurrent downloads is "
-            f"set to: {value}",
-        )
-
-    def adjust_concurrency(delta: int) -> None:
-        now = time.monotonic()
-        if now - last_change["at"] < 0.15:
-            return
-        last_change["at"] = now
-        current = read_int(
-            config,
-            "max_concurrent_downloads",
-            4,
-            minimum=1,
-            maximum=HARD_MAX_CONCURRENT_DOWNLOADS,
-        )
-        new_value = max(
-            1,
-            min(
-                HARD_MAX_CONCURRENT_DOWNLOADS,
-                current + delta,
-            ),
-        )
-        if new_value == current:
-            return
-        config.set(
-            "max_concurrent_downloads", new_value, save=False
-        )
-        downloader.set_concurrency(new_value)
-        progress.set_hotkey_hint(
-            "f4", f"F4/F5 Concurrency [{new_value}]"
-        )
-        with pending_lock:
-            pending["value"] = new_value
-            if pending["timer"] is not None:
-                pending["timer"].cancel()
-            timer = threading.Timer(0.4, flush_concurrency)
-            timer.daemon = True
-            pending["timer"] = timer
-        timer.start()
-
+    pacing_switcher = pacing.ProfileSwitcher(
+        config=config,
+        downloader=downloader,
+        progress=progress,
+    )
     progress.register_hotkey(
         "f4",
-        f"F4/F5 Concurrency [{downloader.concurrency()}]",
-        lambda: adjust_concurrency(-1),
+        pacing_switcher.hint(),
+        lambda: pacing_switcher.cycle(-1),
         priority=35,
     )
     progress.register_hotkey(
-        "f5", "", lambda: adjust_concurrency(1), priority=35
+        "f5", "", lambda: pacing_switcher.cycle(1), priority=35
     )
+
     injector = MetadataInjector(config)
     thumbnails = ThumbnailManager(config)
     post_processor = PostProcessor(
@@ -438,6 +391,20 @@ def main() -> int:
     server._session_path = str(
         app_dir() / "session_state.json"
     )
+
+    def toggle_scan(kind: str) -> None:
+        server.toggle_scan(kind)
+
+    progress.register_hotkey(
+        "f6",
+        "F6/F7 Audio/Video Scan",
+        lambda: toggle_scan("audio"),
+        priority=45,
+    )
+    progress.register_hotkey(
+        "f7", "", lambda: toggle_scan("video"), priority=45
+    )
+    server._sync_scan_hint()
 
     safe_quit_requested = {"value": False}
     quitting = {"value": False}
@@ -515,7 +482,6 @@ def main() -> int:
         logger.debug(traceback.format_exc())
         return 1
     finally:
-        flush_concurrency()
         server.shutdown()
         progress.stop()
         theme.restore_background()

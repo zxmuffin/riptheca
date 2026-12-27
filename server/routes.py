@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from flask import jsonify, request
 
 from core.models import DownloadMode
 
-_ALLOWED_ORIGINS = frozenset(
-    {
-        "https://www.youtube.com",
-        "https://music.youtube.com",
-        "https://youtube.com",
-        "https://m.youtube.com",
-    }
-)
 _EXTENSION_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 _VALID_VIDEO_SORTS = frozenset({None, "res,br", "res,fps"})
 # Advisory only: one WARNING per pending burst, no request is rejected.
@@ -21,11 +15,13 @@ _PENDING_WARN_THRESHOLD = 100
 
 
 def _is_allowed_origin(origin: str) -> bool:
-    """Return True when the browser origin is trusted."""
+    """Return True when the browser origin is trusted.
+
+    Trust boundary (ADR 0009): the side-loaded extension is the only
+    browser client; web pages (including YouTube) get no CORS grant.
+    """
     if not origin:
         return False
-    if origin in _ALLOWED_ORIGINS:
-        return True
     return origin.startswith(_EXTENSION_ORIGIN_PREFIXES)
 
 
@@ -60,6 +56,12 @@ def register_routes(app, server) -> None:
         if not isinstance(url, str) or not url.strip():
             return jsonify({"error": "URL is required"}), 400
         url = url.strip()
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme.lower() not in ("http", "https")
+            or not parsed.netloc
+        ):
+            return jsonify({"error": "Invalid URL"}), 400
 
         context_artist = data.get("context_artist")
         if (
@@ -112,7 +114,11 @@ def register_routes(app, server) -> None:
                 503,
             )
 
-        if server._has_active_prompt():
+        if server._has_active_prompt() or server.is_scanning():
+            queued_for_scan = (
+                server.is_scanning()
+                and not server._has_active_prompt()
+            )
             overflow = False
             with server._pending_lock:
                 server._pending_tasks.append(
@@ -125,17 +131,26 @@ def register_routes(app, server) -> None:
             if overflow:
                 server.progress.log(
                     "warning",
-                    f"Pending queue is over {_PENDING_WARN_THRESHOLD} "
-                    "requests — is the retry prompt waiting for input?",
+                    "More than "
+                    f"{_PENDING_WARN_THRESHOLD} requests are queued — "
+                    "is a prompt waiting for an answer?",
                 )
-            # Prompt may have resolved between check and append.
-            if not server._has_active_prompt():
+            # Prompt or scan may have resolved between check and append.
+            if (
+                not server._has_active_prompt()
+                and not server.is_scanning()
+            ):
                 server.flush_pending_tasks()
+            message = (
+                "Queued pending scan"
+                if queued_for_scan
+                else "Queued pending user input"
+            )
             return (
                 jsonify(
                     {
                         "status": "accepted",
-                        "message": "Queued pending user input",
+                        "message": message,
                     }
                 ),
                 202,

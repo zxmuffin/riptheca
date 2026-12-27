@@ -175,6 +175,14 @@ def test_manifest_icon_files_exist():
             )
 
 
+def test_manifests_have_matching_icons():
+    chrome = _read_json(CHROME_DIR / "manifest.json")
+    firefox = _read_json(FIREFOX_DIR / "manifest.json")
+    assert chrome["icons"] == firefox["icons"]
+    assert chrome["icons"]["96"] == "icon-96.png"
+    assert chrome["icons"]["128"] == "icon.png"
+
+
 def test_background_js_has_notification_helper():
     text = (FIREFOX_DIR / "background.js").read_text(encoding="utf-8")
     assert "NOTIFICATION_TTL_MS" in text

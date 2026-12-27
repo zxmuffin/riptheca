@@ -23,8 +23,8 @@ from core.models import (
 )
 from infra import ytdlp_cli
 from infra.binaries import binary_name
-from infra.cache import DiskCache
-from infra.config import read_float, read_int
+from infra.cache import CacheStats, DiskCache
+from infra.config import DEFAULTS, read_float, read_int
 from infra.retry import retry_call
 from resolvers.base import clean_music_title, make_quality
 from resolvers.ytmusic_client import (
@@ -38,6 +38,20 @@ except ImportError:  # pragma: no cover - optional dependency
     YTMusic = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+# L1 (in-memory) entries per cache dict; expired/oldest entries
+# are trimmed on insert once the cap is exceeded.
+_L1_MAX_ENTRIES = 512
+
+# Catalog album lookup parallelism (ADR 0013): internal constant.
+_RESOLVE_CONCURRENCY = 4
+
+# artist page: release type -> batch_get_* flag that enables it.
+_BATCH_GET_FLAGS = {
+    ReleaseType.ALBUM: "batch_get_albums",
+    ReleaseType.EP: "batch_get_eps",
+    ReleaseType.SINGLE: "batch_get_singles",
+}
 
 
 _HTML_HEADERS = {
@@ -118,6 +132,24 @@ def _resolve_channel_id_via_html(
     return None
 
 
+def _catalog_has_items(catalog: Any) -> bool:
+    """Return True when a catalog holds at least one release id."""
+    if not isinstance(catalog, dict):
+        return False
+    for cat_key in ("albums", "singles"):
+        category = catalog.get(cat_key) or {}
+        if isinstance(category, dict) and category.get("items"):
+            return True
+    return False
+
+
+def _is_cacheable(value: Any, predicate) -> bool:
+    """Return True when ``value`` may be stored and served from cache."""
+    if predicate is None:
+        return True
+    return bool(predicate(value))
+
+
 class YTMusicResolver(IResolver):
     """Resolves YouTube Music URLs (albums, singles, artists)."""
 
@@ -142,21 +174,41 @@ class YTMusicResolver(IResolver):
             "catalog",
             ttl_seconds=self._catalog_ttl_seconds(),
         )
+        album_metadata_ttl = self._album_metadata_ttl_seconds()
         self._albums_disk = DiskCache(
             self._cache_base_dir,
             "albums",
-            ttl_seconds=self._albums_ttl_seconds(),
+            ttl_seconds=album_metadata_ttl,
+        )
+        self._playlists_disk = DiskCache(
+            self._cache_base_dir,
+            "playlists",
+            ttl_seconds=self._playlists_ttl_seconds(),
+        )
+        self._album_ids_disk = DiskCache(
+            self._cache_base_dir,
+            "album_ids",
+            ttl_seconds=album_metadata_ttl,
+        )
+        self._songs_disk = DiskCache(
+            self._cache_base_dir,
+            "songs",
+            ttl_seconds=self._songs_ttl_seconds(),
         )
         # Config is not hot-swapped; computing once avoids repeated dict lookups.
         self._cache_ttl = self._compute_cache_ttl()
         self._channel_ids_disk = DiskCache(
             self._cache_base_dir,
             "channel_ids",
-            ttl_seconds=0,
+            ttl_seconds=None,
         )
         self._catalog_cache: dict[str, tuple[float, dict]] = {}
         self._album_cache: dict[str, tuple[float, Any]] = {}
+        self._playlist_cache: dict[str, tuple[float, Any]] = {}
+        self._album_id_cache: dict[str, tuple[float, Any]] = {}
+        self._song_cache: dict[str, tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
+        self._cache_stats = CacheStats()
         loaded = self._channel_ids_disk.get("state")
         self._channel_id_cache: dict[str, str] = (
             dict(loaded) if isinstance(loaded, dict) else {}
@@ -188,13 +240,22 @@ class YTMusicResolver(IResolver):
 
         olak_id = self._extract_olak(url)
         if olak_id:
-            browse_id = self._call(
-                self.client.get_album_browse_id, olak_id
-            )
-            if not browse_id:
-                raise ValueError(
-                    f"Album not found by ID: {olak_id}"
+            def _load_browse_id() -> str:
+                resolved = self._call(
+                    self.client.get_album_browse_id, olak_id
                 )
+                if not resolved:
+                    raise ValueError(
+                        f"Album not found by ID: {olak_id}"
+                    )
+                return resolved
+
+            browse_id = self._cached(
+                self._album_id_cache,
+                self._album_ids_disk,
+                olak_id,
+                _load_browse_id,
+            )
             return [
                 self._resolve_album(
                     browse_id, mode, quality, video_sort,
@@ -223,7 +284,13 @@ class YTMusicResolver(IResolver):
         m = re.search(r"watch\?v=([A-Za-z0-9_-]{11})", url)
         if not m:
             return {}
-        song = self._call(self.client.get_song, m.group(1))
+        video_id = m.group(1)
+        song = self._cached(
+            self._song_cache,
+            self._songs_disk,
+            video_id,
+            lambda: self._call(self.client.get_song, video_id),
+        )
         if not isinstance(song, dict):
             return {}
         album_info = song.get("album")
@@ -249,7 +316,7 @@ class YTMusicResolver(IResolver):
     def _compute_cache_ttl(self) -> float:
         """Compute in-memory cache TTL from config (default 3600s)."""
         minutes = read_float(
-            self.config, "cache_ttl_minutes", 60.0, minimum=0.0
+            self.config, "cache_memory_ttl_minutes", 60.0, minimum=0.0
         )
         return minutes * 60.0
 
@@ -264,10 +331,24 @@ class YTMusicResolver(IResolver):
         )
         return hours * 3600
 
-    def _albums_ttl_seconds(self) -> int:
-        """Return the disk album TTL in seconds (default 604800)."""
+    def _album_metadata_ttl_seconds(self) -> int:
+        """Return the albums/album_ids disk TTL in seconds (default 30 d)."""
         days = read_int(
-            self.config, "cache_albums_ttl_days", 7, minimum=0
+            self.config, "cache_album_metadata_ttl_days", 30, minimum=0
+        )
+        return days * 86400
+
+    def _playlists_ttl_seconds(self) -> int:
+        """Return the playlists disk TTL in seconds (default 1 d)."""
+        days = read_int(
+            self.config, "cache_playlists_ttl_days", 1, minimum=0
+        )
+        return days * 86400
+
+    def _songs_ttl_seconds(self) -> int:
+        """Return the songs disk TTL in seconds (default 30 d)."""
+        days = read_int(
+            self.config, "cache_songs_ttl_days", 30, minimum=0
         )
         return days * 86400
 
@@ -285,39 +366,78 @@ class YTMusicResolver(IResolver):
     def _cleanup_disk_caches(self) -> None:
         """Purge stale disk entries; never fatal at startup."""
         try:
-            self._catalog_disk.cleanup(max_age_days=30)
-            self._albums_disk.cleanup(max_age_days=30)
-            self._channel_ids_disk.cleanup(max_age_days=365)
+            self._catalog_disk.cleanup()
+            self._albums_disk.cleanup()
+            self._playlists_disk.cleanup()
+            self._album_ids_disk.cleanup()
+            self._songs_disk.cleanup()
         except Exception as exc:  # noqa: BLE001
             logger.warning("disk cache cleanup failed: %s", exc)
 
     def _resolve_concurrency(self) -> int:
-        """Return album resolve concurrency clamped to [1, 16]."""
-        return read_int(
-            self.config,
-            "resolve_concurrency",
-            4,
-            minimum=1,
-            maximum=16,
-        )
+        """Album resolve concurrency (ADR 0013: internal constant)."""
+        return _RESOLVE_CONCURRENCY
 
-    def _cached(self, l1_cache, disk_cache, key, loader):
+    def _cached(
+        self, l1_cache, disk_cache, key, loader, is_cacheable=None
+    ):
         """Return a cached value, computing it via loader on a miss.
 
-        Lookup order: L1 (in-memory, ``cache_ttl_minutes``) ->
-        L2 (``DiskCache``) -> loader (network). An L2 hit repopulates
-        L1 so the rest of the session stays in memory.
+        Lookup order: L1 (in-memory, ``cache_memory_ttl_minutes``,
+        clamped to the namespace disk TTL) -> L2 (``DiskCache``) ->
+        loader (network). An L2 hit repopulates L1 so the rest of the
+        session stays in memory. A disabled disk cache disables the
+        whole namespace (L1 and L2).
+
+        ``is_cacheable`` optionally vetoes a value that must not be
+        stored (an empty artist catalog): it is still returned to the
+        caller, but never written to L1/L2, and an already stored
+        entry of that shape is dropped on read so a single empty
+        fetch cannot poison the namespace for the whole disk TTL.
         """
+        disk_ttl = disk_cache.ttl_seconds
+        if disk_ttl is not None and disk_ttl <= 0:
+            self._cache_stats.record(disk_cache.namespace, "miss")
+            logger.debug(
+                "cache miss (disabled): %s/%s",
+                disk_cache.namespace,
+                key,
+            )
+            return loader()
         ttl = self._cache_ttl_seconds()
+        if ttl > 0 and disk_ttl is not None:
+            ttl = min(ttl, float(disk_ttl))
         if ttl > 0:
             with self._cache_lock:
                 entry = l1_cache.get(key)
                 if entry is not None:
                     ts, value = entry
-                    if time.monotonic() - ts < ttl:
+                    if time.monotonic() - ts < ttl and _is_cacheable(
+                        value, is_cacheable
+                    ):
+                        self._cache_stats.record(
+                            disk_cache.namespace, "l1"
+                        )
+                        logger.debug(
+                            "memory cache hit: %s/%s",
+                            disk_cache.namespace,
+                            key,
+                        )
                         return value
+                    l1_cache.pop(key, None)
         disk_value = disk_cache.get(key)
+        if disk_value is not None and not _is_cacheable(
+            disk_value, is_cacheable
+        ):
+            logger.warning(
+                "dropping unusable cache entry: %s/%s",
+                disk_cache.namespace,
+                key,
+            )
+            disk_cache.invalidate(key)
+            disk_value = None
         if disk_value is not None:
+            self._cache_stats.record(disk_cache.namespace, "l2")
             logger.info(
                 "disk cache hit: %s/%s",
                 disk_cache.namespace,
@@ -325,12 +445,25 @@ class YTMusicResolver(IResolver):
             )
             if ttl > 0:
                 with self._cache_lock:
-                    l1_cache[key] = (time.monotonic(), disk_value)
+                    self._store_l1(
+                        l1_cache, key, disk_value, ttl
+                    )
             return disk_value
+        self._cache_stats.record(disk_cache.namespace, "miss")
+        logger.debug(
+            "cache miss: %s/%s", disk_cache.namespace, key
+        )
         value = loader()
+        if not _is_cacheable(value, is_cacheable):
+            logger.warning(
+                "not caching empty result: %s/%s",
+                disk_cache.namespace,
+                key,
+            )
+            return value
         if ttl > 0:
             with self._cache_lock:
-                l1_cache[key] = (time.monotonic(), value)
+                self._store_l1(l1_cache, key, value, ttl)
         try:
             disk_cache.set(key, value)
         except Exception as exc:  # noqa: BLE001
@@ -338,6 +471,29 @@ class YTMusicResolver(IResolver):
                 "disk cache write failed for %s: %s", key, exc
             )
         return value
+
+    @staticmethod
+    def _store_l1(l1_cache, key, value, ttl: float) -> None:
+        """Insert into the L1 dict; trim expired and oldest entries."""
+        now = time.monotonic()
+        l1_cache[key] = (now, value)
+        if len(l1_cache) <= _L1_MAX_ENTRIES:
+            return
+        for stale_key in [
+            k
+            for k, (ts, _v) in l1_cache.items()
+            if now - ts >= ttl
+        ]:
+            l1_cache.pop(stale_key, None)
+        while len(l1_cache) > _L1_MAX_ENTRIES:
+            oldest = min(
+                l1_cache, key=lambda k: l1_cache[k][0]
+            )
+            l1_cache.pop(oldest, None)
+
+    def cache_stats(self) -> dict:
+        """Return per-namespace L1/L2/miss counters for audits."""
+        return self._cache_stats.snapshot()
 
     def _resolve_album(
         self,
@@ -398,7 +554,7 @@ class YTMusicResolver(IResolver):
                 continue
             track_title = track.get("title") or "Unknown Title"
             clean_titles = (
-                self.config.get("filenames_clean_music_titles", True)
+                self.config.get("music_clean_titles", True)
                 if self.config is not None
                 else True
             )
@@ -479,7 +635,15 @@ class YTMusicResolver(IResolver):
         the track number. Only the title provenance changes.
         """
         limit = self._dynamic_track_limit(playlist_id)
-        data = get_playlist_tracks(self.client, playlist_id, limit)
+        cache_key = f"{playlist_id}:{limit if limit else 0}"
+        data = self._cached(
+            self._playlist_cache,
+            self._playlists_disk,
+            cache_key,
+            lambda: get_playlist_tracks(
+                self.client, playlist_id, limit
+            ),
+        )
         audio_format, video_quality = make_quality(mode, quality)
         title = data.get("title") or "Unknown Playlist"
         author = data.get("author")
@@ -488,7 +652,7 @@ class YTMusicResolver(IResolver):
         playlist_artist = str(author or "Unknown Artist")
         playlist_thumbnail = self._pick_thumbnail(data)
         clean_titles = (
-            self.config.get("filenames_clean_music_titles", True)
+            self.config.get("music_clean_titles", True)
             if self.config is not None
             else True
         )
@@ -616,24 +780,39 @@ class YTMusicResolver(IResolver):
             lambda: get_artist_catalog(
                 self.client, channel_id, config=self.config
             ),
+            is_cacheable=_catalog_has_items,
         )
 
+        all_ids: List[str] = []
         browse_ids: List[str] = []
         for cat_key in ("albums", "singles"):
             category = catalog.get(cat_key) or {}
             for browse_id in category.get("items") or []:
-                if browse_id and browse_id not in browse_ids:
+                if not browse_id:
+                    continue
+                if browse_id not in all_ids:
+                    all_ids.append(browse_id)
+                if browse_id in browse_ids:
+                    continue
+                if self._section_enabled(cat_key):
                     browse_ids.append(browse_id)
 
         logger.info(
-            "artist stage: catalog fetched, releases=%d",
+            "artist stage: catalog fetched, releases=%d, enabled=%d",
+            len(all_ids),
             len(browse_ids),
         )
-        if not browse_ids:
+        if not all_ids:
             raise ValueError(
-                "Failed to fetch artist catalog: "
+                "Artist catalog is empty: "
                 f"{channel_id}"
             )
+        if not browse_ids:
+            logger.info(
+                "artist stage: every release type is disabled; "
+                "nothing to fetch"
+            )
+            return []
 
         workers = self._resolve_concurrency()
         if workers <= 1 or len(browse_ids) <= 1:
@@ -642,7 +821,7 @@ class YTMusicResolver(IResolver):
                 group = self._resolve_one(
                     browse_id, mode, quality, video_sort, context_artist
                 )
-                if group is not None:
+                if group is not None and self._keep_release(group):
                     groups.append(group)
             return groups
 
@@ -663,7 +842,7 @@ class YTMusicResolver(IResolver):
         groups = []
         for future in futures:
             result = future.result()
-            if result is not None:
+            if result is not None and self._keep_release(result):
                 groups.append(result)
         return groups
 
@@ -684,6 +863,35 @@ class YTMusicResolver(IResolver):
         except ValueError as exc:
             logger.warning("skip album %s: %s", browse_id, exc)
             return None
+
+    def _batch_get(self, key: str) -> bool:
+        """Read a batch_get_* release filter; default from DEFAULTS."""
+        default = bool(DEFAULTS[key])
+        if self.config is None:
+            return default
+        return bool(self.config.get(key, default))
+
+    def _section_enabled(self, cat_key: str) -> bool:
+        """True when a catalog shelf has at least one enabled type."""
+        if cat_key == "albums":
+            return self._batch_get("batch_get_albums")
+        return self._batch_get("batch_get_singles") or self._batch_get(
+            "batch_get_eps"
+        )
+
+    def _keep_release(self, group: Any) -> bool:
+        """Drop a resolved artist release whose type is switched off."""
+        flag = _BATCH_GET_FLAGS.get(getattr(group, "type", None))
+        if flag is None:
+            return True
+        if self._batch_get(flag):
+            return True
+        logger.info(
+            "artist stage: skip release %s (type %s disabled)",
+            getattr(group, "title", "?"),
+            getattr(group, "type", "?"),
+        )
+        return False
 
     def _resolve_channel_id(self, artist_ref: str, url: str) -> str:
         """Resolve an artist channelId via MPAD token, HTML, then yt-dlp.
@@ -754,16 +962,17 @@ class YTMusicResolver(IResolver):
             result = subprocess.run(
                 args,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 check=True,
                 env=self._get_env(),
                 timeout=timeout,
             )
-            data = json.loads(result.stdout)
+            data = json.loads(
+                ytdlp_cli.decode_child_output(result.stdout)
+            )
         except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
+            stderr = ytdlp_cli.decode_child_output(
+                exc.stderr or b""
+            ).strip()
             last_line = (
                 stderr.splitlines()[-1] if stderr else "no stderr"
             )
@@ -826,7 +1035,7 @@ class YTMusicResolver(IResolver):
         return None
 
     def _get_env(self) -> dict:
-        return ytdlp_cli.env(self.bin_dir, utf8=False)
+        return ytdlp_cli.env(self.bin_dir)
 
     def _resolve_timeout(self) -> float:
         raw = (

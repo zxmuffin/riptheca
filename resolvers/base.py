@@ -44,8 +44,9 @@ def clean_music_title(title: str) -> str:
     """
     if not title:
         return title
+    original = title
     prev = None
     while prev != title:
         prev = title
         title = _SUFFIX_RE.sub("", title).strip()
-    return title or prev
+    return title or original

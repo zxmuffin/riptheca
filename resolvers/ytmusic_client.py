@@ -6,7 +6,7 @@ import functools
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, List, Optional, Set
+from typing import Any, List, Optional
 
 import requests
 
@@ -119,19 +119,30 @@ def _locate(node: Any, key: str) -> Any:
     return None
 
 
-def _continuation_token(response: Any) -> Optional[str]:
+def _continuation_token(
+    response: Any, ids: Optional[List[str]] = None
+) -> Optional[str]:
     """Return the first non-empty continuation token, if any.
 
-    A single tree walk recognises the three known layouts so the response
-    is not traversed three times. Priority is preserved: classic
-    ``continuations[].continuation`` → ``continuationCommand.token`` →
-    ``browseSectionListReloadEndpoint.continuation.reloadContinuationData
-    .continuation``.
+    A single tree walk recognises the three known layouts and, when
+    ``ids`` is passed, collects unique ``MPREb_*`` ids in the same
+    pass. Priority: classic ``continuations[].continuation`` →
+    ``continuationCommand.token`` →
+    ``browseSectionListReloadEndpoint.continuation.
+    reloadContinuationData.continuation``.
     """
     found: dict[str, str] = {}
 
     def walk(node: Any, in_classic: bool = False) -> None:
         if isinstance(node, dict):
+            if ids is not None:
+                browse_id = node.get("browseId")
+                if (
+                    isinstance(browse_id, str)
+                    and browse_id.startswith("MPREb_")
+                    and browse_id not in ids
+                ):
+                    ids.append(browse_id)
             if in_classic and "classic" not in found:
                 token = node.get("continuation")
                 if isinstance(token, str) and token:
@@ -175,27 +186,9 @@ def _continuation_token(response: Any) -> Optional[str]:
 
 def _collect_browse_ids(node: Any) -> List[str]:
     """Recursively collect unique ``MPREb_*`` ids from any JSON node."""
-    found: List[str] = []
-    seen: Set[str] = set()
-
-    def walk(current: Any) -> None:
-        if isinstance(current, dict):
-            browse_id = current.get("browseId")
-            if (
-                isinstance(browse_id, str)
-                and browse_id.startswith("MPREb_")
-                and browse_id not in seen
-            ):
-                seen.add(browse_id)
-                found.append(browse_id)
-            for value in current.values():
-                walk(value)
-        elif isinstance(current, list):
-            for value in current:
-                walk(value)
-
-    walk(node)
-    return found
+    ids: List[str] = []
+    _continuation_token(node, ids=ids)
+    return ids
 
 
 def _extend_unique(target: List[str], extra: Any) -> None:
@@ -325,8 +318,9 @@ def _load_view_all(
     response = retry_call(
         lambda: client._send_request("browse", first_payload)
     )
-    _extend_unique(items, _collect_browse_ids(response))
-    token = _continuation_token(response)
+    page_ids: List[str] = []
+    token = _continuation_token(response, ids=page_ids)
+    _extend_unique(items, page_ids)
     page_index = 1
     logger.info(
         "view-all %s: page %d → %d items, continuation=%s",
@@ -342,8 +336,9 @@ def _load_view_all(
         response = retry_call(
             lambda: client._send_request("browse", payload)
         )
-        _extend_unique(items, _collect_browse_ids(response))
-        token = _continuation_token(response)
+        page_ids = []
+        token = _continuation_token(response, ids=page_ids)
+        _extend_unique(items, page_ids)
         page_index += 1
         logger.info(
             "view-all %s: page %d → %d items, continuation=%s",

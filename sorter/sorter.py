@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import unicodedata
@@ -10,6 +11,7 @@ from pathlib import Path
 from core.interfaces import IConfig, ISorter
 from core.models import DownloadJob, DownloadMode, ReleaseType
 from core.naming import (
+    OVERWRITE_INDEX_MAX,
     fit_filename,
     format_date,
     move_leading_article_to_end,
@@ -37,6 +39,15 @@ _FORBIDDEN_MAP = (
 _MINIMAL_SUBST = re.compile(r'[<>:"/\\|?*]')
 
 
+# Windows device names are invalid as a file/folder stem regardless of
+# extension; the sanitizer appends '_' to the first dot-segment.
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
 class Sorter(ISorter):
     """Resolves a DownloadJob into an absolute output folder and filename."""
 
@@ -55,17 +66,13 @@ class Sorter(ISorter):
             base = base / self._format_subfolder(job)
 
         ext = self._get_extension(job)
-        sanitize = bool(self.config.get("filenames_sanitize", True))
-        fold = bool(self.config.get("filenames_force_unicode", True))
+        sanitize = bool(self.config.get("general_sanitize_names", True))
+        fold = bool(self.config.get("general_force_unicode", True))
 
         def clean(text):
             return self._clean(text, sanitize, fold)
 
         title = clean(job.title)
-        use_date = (
-            self.config.get("filenames_include_release_date", False)
-            and job.release_type not in _TYPE_FOLDERS
-        )
 
         if job.release_type in _TYPE_FOLDERS:
             primary_artist = (
@@ -73,27 +80,25 @@ class Sorter(ISorter):
                 or job.album_artist
                 or job.artist.split("/")[0]
             )
-            if self.config.get("filenames_article_to_end", False):
+            if self.config.get("folder_article_to_end", False):
                 primary_artist = move_leading_article_to_end(primary_artist)
             album = clean(job.album or "Unknown Album")
             year = str(job.year) if job.year else "Unknown Year"
-            folder = (
-                base
-                / clean(primary_artist)
-                / _TYPE_FOLDERS[job.release_type]
-                / f"{year} - {album}"
-            )
+            folder = base / clean(primary_artist)
+            if self.config.get("separate_release_types", True):
+                folder = folder / _TYPE_FOLDERS[job.release_type]
+            folder = folder / f"{year} - {album}"
             prefix: str | None = self._format_track(job)
         elif job.release_type == ReleaseType.VARIOUS:
             folder = base / clean(job.album or "Unknown Album")
-            prefix = (
-                format_date(job.upload_date)
-                if use_date
-                else self._format_track(job)
-            )
+            prefix = self._various_prefix(job)
         else:
             folder = base
-            prefix = format_date(job.upload_date) if use_date else None
+            prefix = (
+                format_date(job.upload_date)
+                if self._uses_date_prefix(job)
+                else None
+            )
 
         filename = self._filename(folder, prefix, title, ext)
         return job.model_copy(
@@ -141,6 +146,21 @@ class Sorter(ISorter):
             return f"{job.track_number:02d}"
         return "01"
 
+    def _uses_date_prefix(self, job: DownloadJob) -> bool:
+        key = (
+            "video_date_prefix_playlist"
+            if job.is_playlist
+            else "video_date_prefix_standalone"
+        )
+        return bool(self.config.get(key, DEFAULTS[key]))
+
+    def _various_prefix(self, job: DownloadJob) -> str | None:
+        if job.track_number:
+            return self._format_track(job)
+        if self._uses_date_prefix(job):
+            return format_date(job.upload_date)
+        return None
+
     def _apply_overwrite_mode(self, folder: Path, filename: str) -> str:
         # Only no_overwrite adds a numeric suffix; continue/overwrite leave the name intact.
         mode = str(
@@ -152,7 +172,15 @@ class Sorter(ISorter):
         candidate = filename
         index = 1
         while (folder / candidate).exists():
-            candidate = f"{stem}_{index}{suffix}"
+            if index <= OVERWRITE_INDEX_MAX:
+                candidate = f"{stem}_{index}{suffix}"
+            else:
+                digest = hashlib.sha1(
+                    f"{filename}:{index}".encode("utf-8")
+                ).hexdigest()[:8]
+                candidate = fit_filename(
+                    folder, f"{stem}_{digest}{suffix}"
+                )
             index += 1
         return candidate
 
@@ -181,14 +209,25 @@ class Sorter(ISorter):
         text = re.sub(r",(\S)", r", \1", text)
         return text
 
+    @staticmethod
+    def _guard_reserved_name(text: str) -> str:
+        """Append '_' to the first dot-segment when it is a Windows device name."""
+        if not text:
+            return text
+        first, sep, rest = text.partition(".")
+        if first.strip().upper() in _WINDOWS_RESERVED:
+            return f"{first}_{sep}{rest}"
+        return text
+
     @classmethod
     def _sanitize(
         cls, name, max_length: int = 200, fold: bool = True
     ) -> str:
         text = cls._normalize_name(name, fold=fold).rstrip(" .")
         text = text[:max_length].rstrip(" .")
-        return text or "_"
+        return cls._guard_reserved_name(text or "_")
 
     @classmethod
     def _sanitize_minimal(cls, name) -> str:
-        return _MINIMAL_SUBST.sub("_", str(name)) or "_"
+        text = _MINIMAL_SUBST.sub("_", str(name))
+        return cls._guard_reserved_name(text or "_")

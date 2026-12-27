@@ -7,9 +7,24 @@ from core.naming import (
     DATE_PREFIX_PLACEHOLDER,
     date_prefix,
     format_date,
+    match_key,
     move_leading_article_to_end,
+    strip_name_prefix,
     titles_differ,
 )
+
+
+def test_strip_name_prefix_drops_number_and_date():
+    assert strip_name_prefix("01 - Track") == "Track"
+    assert strip_name_prefix("2021.10.05 - Track") == "Track"
+    assert strip_name_prefix("0000.00.00 - Track") == "Track"
+    assert strip_name_prefix("Track") == "Track"
+
+
+def test_match_key_folds_case_unicode_and_spaces():
+    assert match_key("Song") == match_key(" song ")
+    assert match_key("\uff33\uff4f\uff4e\uff47") == "song"
+    assert match_key("A  B") == "a b"
 
 
 @pytest.mark.parametrize(

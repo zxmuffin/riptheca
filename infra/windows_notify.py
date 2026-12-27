@@ -74,7 +74,7 @@ def stop_flashing() -> bool:
 
 
 def play_success_sound() -> bool:
-    """Play a TADA-family sound, then a system beep, then silence."""
+    """Play a TADA-family candidate sound, falling back to a beep."""
     if sys.platform != "win32":
         return False
     try:

@@ -36,7 +36,7 @@ class MetadataInjector(IMetadataInjector):
     def _artist_values(self, job: DownloadJob) -> list[str]:
         """Return ARTIST tag values for the configured artist mode."""
         include_all = (
-            bool(self.config.get("embed_featured_artists", False))
+            bool(self.config.get("music_embed_featured_artists", False))
             if self.config is not None
             else False
         )
@@ -52,7 +52,7 @@ class MetadataInjector(IMetadataInjector):
     def _embed_sort(self) -> bool:
         """Return True when artist sort tags are enabled."""
         return bool(
-            self.config.get("embed_sort_tags", False)
+            self.config.get("music_embed_sort_tags", False)
             if self.config is not None
             else False
         )

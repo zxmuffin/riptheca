@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -25,6 +26,7 @@ from core.models import (
     ReleaseType,
     VideoQuality,
 )
+from infra.integrity import IntegrityIndex
 from server.app import (
     _NON_RETRYABLE,
     RipthecaServer,
@@ -52,7 +54,9 @@ def _make_config(values=None):
     return config
 
 
-def _make_server(config_values=None, retry_path=None):
+def _make_server(
+    config_values=None, retry_path=None, integrity_index_path=None,
+):
     downloader = Mock(spec=IDownloader)
     downloader.is_stopped.return_value = False
     downloader.is_draining.return_value = False
@@ -63,6 +67,7 @@ def _make_server(config_values=None, retry_path=None):
         config=_make_config(config_values),
         progress=Mock(spec=IProgressReporter),
         post_processor=Mock(spec=IPostProcessor),
+        integrity_index_path=integrity_index_path,
     )
     server._executor = Mock()
     server._resolve_executor = Mock()
@@ -106,14 +111,11 @@ def test_test_route_options():
     assert response.status_code == 200
 
 
-def test_cors_allows_youtube_origin():
+def test_cors_rejects_youtube_origin():
     response = _make_server().app.test_client().post(
         "/test", headers={"Origin": "https://www.youtube.com"}
     )
-    assert response.headers.get("Access-Control-Allow-Origin") == (
-        "https://www.youtube.com"
-    )
-    assert response.headers.get("Vary") == "Origin"
+    assert response.headers.get("Access-Control-Allow-Origin") is None
 
 
 def test_cors_rejects_evil_origin():
@@ -137,6 +139,7 @@ def test_cors_allows_extension_origin():
     assert response.headers.get("Access-Control-Allow-Origin") == (
         "chrome-extension://abc"
     )
+    assert response.headers.get("Vary") == "Origin"
 
 
 # -------------------------------------------------------------- /download
@@ -152,9 +155,35 @@ def test_download_requires_url():
     assert response.get_json()["error"] == "URL is required"
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "notaurl",
+        "youtube.com/watch?v=x",
+        "ftp://example.com/x",
+        "file:///C:/x.mp3",
+        "https://",
+    ],
+)
+def test_download_rejects_non_http_url(url):
+    response = _make_server().app.test_client().post(
+        "/download", json={"url": url}
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Invalid URL"
+
+
+def test_download_accepts_non_youtube_http_url():
+    """Trust policy (ADR 0009): any http(s) host is accepted."""
+    response = _make_server().app.test_client().post(
+        "/download", json={"url": "https://example.com/media"}
+    )
+    assert response.status_code == 202
+
+
 def test_download_invalid_mode():
     response = _make_server().app.test_client().post(
-        "/download", json={"url": "x", "mode": "garbage"}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x", "mode": "garbage"}
     )
     assert response.status_code == 400
     assert response.get_json()["error"] == "Invalid mode: garbage"
@@ -162,7 +191,7 @@ def test_download_invalid_mode():
 
 def test_download_defaults_audio_mp3():
     server = _make_server()
-    response = server.app.test_client().post("/download", json={"url": "x"})
+    response = server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
 
     assert response.status_code == 202
     snapshot = server.tasks.snapshot()
@@ -173,7 +202,7 @@ def test_download_defaults_audio_mp3():
 
 def test_download_rejects_non_string_quality():
     response = _make_server().app.test_client().post(
-        "/download", json={"url": "x", "quality": 320}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x", "quality": 320}
     )
     assert response.status_code == 400
     assert "Invalid quality" in response.get_json()["error"]
@@ -189,7 +218,7 @@ def test_download_rejects_non_string_url():
 def test_download_rejects_non_string_video_sort():
     response = _make_server().app.test_client().post(
         "/download",
-        json={"url": "x", "mode": "video", "video_sort": ["res,br"]},
+        json={"url": "https://www.youtube.com/watch?v=x", "mode": "video", "video_sort": ["res,br"]},
     )
     assert response.status_code == 400
 
@@ -197,7 +226,7 @@ def test_download_rejects_non_string_video_sort():
 def test_download_defaults_video_bestp():
     server = _make_server()
     response = server.app.test_client().post(
-        "/download", json={"url": "x", "mode": "video"}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x", "mode": "video"}
     )
 
     assert response.status_code == 202
@@ -207,7 +236,7 @@ def test_download_defaults_video_bestp():
 def test_download_invalid_video_sort():
     response = _make_server().app.test_client().post(
         "/download",
-        json={"url": "x", "mode": "video", "video_sort": "garbage"},
+        json={"url": "https://www.youtube.com/watch?v=x", "mode": "video", "video_sort": "garbage"},
     )
     assert response.status_code == 400
     assert response.get_json()["error"] == "Invalid video_sort: garbage"
@@ -216,10 +245,10 @@ def test_download_invalid_video_sort():
 @pytest.mark.parametrize(
     "payload",
     [
-        {"url": "x"},
-        {"url": "x", "video_sort": "res,br"},
-        {"url": "x", "video_sort": "res,fps"},
-        {"url": "x", "video_sort": None},
+        {"url": "https://www.youtube.com/watch?v=x"},
+        {"url": "https://www.youtube.com/watch?v=x", "video_sort": "res,br"},
+        {"url": "https://www.youtube.com/watch?v=x", "video_sort": "res,fps"},
+        {"url": "https://www.youtube.com/watch?v=x", "video_sort": None},
     ],
 )
 def test_download_valid_video_sort(payload):
@@ -231,7 +260,7 @@ def test_download_after_shutdown_returns_503():
     server = _make_server()
     server.shutdown()
 
-    response = server.app.test_client().post("/download", json={"url": "x"})
+    response = server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
     assert response.status_code == 503
 
 
@@ -239,8 +268,12 @@ def test_download_dedup_active_url():
     server = _make_server()
     client = server.app.test_client()
 
-    first = client.post("/download", json={"url": "same"})
-    second = client.post("/download", json={"url": "same"})
+    first = client.post(
+        "/download", json={"url": "https://www.youtube.com/watch?v=same"}
+    )
+    second = client.post(
+        "/download", json={"url": "https://www.youtube.com/watch?v=same"}
+    )
 
     assert first.status_code == 202
     assert second.status_code == 202
@@ -258,7 +291,7 @@ def test_download_options():
 def test_download_forwards_context_artist_to_worker():
     server = _make_server()
     response = server.app.test_client().post(
-        "/download", json={"url": "x", "context_artist": "Scriptz"}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x", "context_artist": "Scriptz"}
     )
 
     assert response.status_code == 202
@@ -269,7 +302,7 @@ def test_download_forwards_context_artist_to_worker():
 def test_download_blank_context_artist_becomes_none():
     server = _make_server()
     response = server.app.test_client().post(
-        "/download", json={"url": "x", "context_artist": "   "}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x", "context_artist": "   "}
     )
 
     assert response.status_code == 202
@@ -351,6 +384,41 @@ def test_run_task_success_pipeline():
     assert server.tasks.get(task.id).status.value == "completed"
 
 
+def test_log_final_batch_complete_cleans_cache_and_rows():
+    server = _make_server()
+
+    server._log_final_batch_complete(0)
+
+    server.post_processor.cleanup_cache.assert_called_once_with()
+    server.progress.retire_finished.assert_called_once_with()
+
+
+def test_server_startup_prunes_missing_integrity_records(
+    tmp_path,
+):
+    index_path = tmp_path / "integrity_index.json"
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    (downloads / "kept.opus").write_bytes(b"x")
+    writer = IntegrityIndex(index_path, flush_delay=10.0)
+    writer.record("kept.opus", duration=1.0, size=1)
+    writer.record("gone.opus", duration=2.0, size=2)
+    writer.flush()
+
+    server = _make_server(
+        {"download_folder": str(downloads)},
+        integrity_index_path=index_path,
+    )
+    server._index.flush()
+
+    assert server._index.get("kept.opus") is not None
+    assert server._index.get("gone.opus") is None
+    data = json.loads(
+        index_path.read_text(encoding="utf-8")
+    )
+    assert set(data) == {"kept.opus"}
+
+
 def test_thumbnail_fetch_runs_outside_post_lock():
     import threading
 
@@ -414,7 +482,7 @@ def test_run_task_download_error_marks_failed():
     record = server.tasks.get(task.id)
     assert record.status.value == "failed"
     assert record.error == "boom"
-    server.progress.log.assert_any_call("error", "Failed to process url: boom")
+    server.progress.log.assert_any_call("error", "Couldn't process url: boom")
 
 
 def test_run_task_unhandled_downloader_exception_marks_failed():
@@ -440,7 +508,7 @@ def test_run_task_unhandled_downloader_exception_marks_failed():
 
 def test_run_task_postprocess_failure_isolates_to_failed_track():
     server = _make_server({
-        "album_sleep_interval": 0, "retry_failed_pass": False,
+        "album_sleep_interval": 0, "batch_retry_passes": 0,
     })
     server.resolver.resolve.return_value = [_make_group(3)]
     server.sorter.resolve.side_effect = lambda job: job
@@ -521,9 +589,8 @@ def test_run_task_cancelled_by_downloader_stop():
 
 
 def test_run_task_saved_covers_per_release():
-    server = _make_server(
-        {"album_sleep_interval": 0, "group_window": 1}
-    )
+    server = _make_server({"album_sleep_interval": 0})
+    server._group_window = lambda: 1
     server.resolver.resolve.return_value = [_make_group(2), _make_group(3)]
     server.sorter.resolve.side_effect = lambda job: job
     results = [["p1", "p2"], ["p3", "p4", "p5"]]
@@ -580,10 +647,10 @@ def test_run_task_streams_downloaded_per_track():
 @pytest.mark.parametrize(
     "values,expected",
     [
-        ({"retry_failed_pass": False}, 0),
-        ({"retry_failed_attempts": 5}, 3),
-        ({"retry_failed_attempts": -1}, 0),
-        ({"retry_failed_attempts": "garbage"}, 1),
+        ({"batch_retry_passes": 0}, 0),
+        ({"batch_retry_passes": 5}, 3),
+        ({"batch_retry_passes": -1}, 0),
+        ({"batch_retry_passes": "garbage"}, 0),
     ],
 )
 def test_retry_failed_attempts_config(values, expected):
@@ -593,7 +660,7 @@ def test_retry_failed_attempts_config(values, expected):
 
 def test_run_task_records_failed_tracks():
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False}
+        {"album_sleep_interval": 0, "batch_retry_passes": 0}
     )
     group = _make_group(1)
     server.resolver.resolve.return_value = [group]
@@ -620,8 +687,7 @@ def test_run_task_retry_pass_success():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -654,8 +720,7 @@ def test_run_task_retry_pass_progress_never_exceeds_100():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -694,8 +759,7 @@ def test_run_task_retry_exhausted():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -726,8 +790,7 @@ def test_run_task_retry_duplicates_avoided():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 2,
+            "batch_retry_passes": 2,
         }
     )
     group = _make_group(1)
@@ -756,8 +819,7 @@ def test_run_task_retry_task_skips_auto_retry():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     job = DownloadJob(url="u1", mode=DownloadMode.AUDIO, title="t1")
@@ -794,7 +856,7 @@ def test_run_task_retry_task_skips_auto_retry():
     # ---------------------------------------------------------------- _pool_size
 @pytest.mark.parametrize(
     "value,expected",
-    [(5, 5), (-5, 1), ("garbage", 4), (0, 1)],
+    [(5, 5), (-5, 1), ("garbage", 12), (0, 1)],
 )
 def test_pool_size(value, expected):
     server = _make_server({"max_concurrent_downloads": value})
@@ -931,6 +993,272 @@ def test_groups_from_plan_skips_completed_and_failed(
     )
 
 
+def test_adopt_existing_renames_same_tail_sibling(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    (folder / "01 - Song.mkv").write_bytes(b"x" * 4)
+    job = DownloadJob(
+        url="u", mode=DownloadMode.VIDEO, title="Song",
+    )
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    assert groups == []
+    assert (folder / "Song.mkv").is_file()
+    assert not (folder / "01 - Song.mkv").exists()
+
+
+def test_adopt_existing_target_counts_as_present(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    (folder / "Song.mkv").write_bytes(b"x" * 4)
+    job = DownloadJob(
+        url="u", mode=DownloadMode.VIDEO, title="Song",
+    )
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    assert groups == []
+
+
+def test_adopt_existing_keeps_new_job(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    job = DownloadJob(
+        url="u", mode=DownloadMode.VIDEO, title="New",
+    )
+    job.output_dir = str(folder)
+    job.filename_template = "New.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 0
+    assert [j.url for g in groups for j in g.jobs] == ["u"]
+
+
+def test_adopt_existing_moves_index_entry(tmp_path):
+    base = tmp_path / "download"
+    folder = base / "Channel"
+    folder.mkdir(parents=True)
+    (folder / "01 - Song.mkv").write_bytes(b"x" * 4)
+    index_path = tmp_path / "integrity_index.json"
+    index = IntegrityIndex(index_path, flush_delay=10.0)
+    index.record("Channel/01 - Song.mkv", duration=42.0, size=4)
+    index.flush()
+    server = _make_server(
+        {"download_folder": str(base)},
+        integrity_index_path=index_path,
+    )
+    job = DownloadJob(url="u", mode=DownloadMode.VIDEO, title="Song")
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    assert "Channel/01 - Song.mkv" not in data
+    assert data["Channel/Song.mkv"] == {"size": 4, "duration": 42.0}
+
+
+def test_adopt_existing_keeps_real_date_over_placeholder(tmp_path):
+    base = tmp_path / "download"
+    folder = base / "Playlist"
+    folder.mkdir(parents=True)
+    existing = folder / "2021.01.01 - V1.mp4"
+    existing.write_bytes(b"x" * 8)
+    server = _make_server({"download_folder": str(base)})
+    job = DownloadJob(url="u", mode=DownloadMode.VIDEO, title="V1")
+    job.output_dir = str(folder)
+    job.filename_template = "0000.00.00 - V1.mp4"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Playlist",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    assert groups == []
+    assert existing.is_file()
+    assert not (folder / "0000.00.00 - V1.mp4").exists()
+
+
+def test_adopt_existing_does_not_steal_same_tail(tmp_path):
+    folder = tmp_path / "release"
+    folder.mkdir()
+    first = folder / "01 - Intro.opus"
+    first.write_bytes(b"x" * 4)
+    server = _make_server({"download_folder": str(tmp_path)})
+    jobs = []
+    for name in ("01 - Intro.opus", "02 - Intro.opus"):
+        job = DownloadJob(
+            url=name, mode=DownloadMode.AUDIO, title="Intro"
+        )
+        job.output_dir = str(folder)
+        job.filename_template = name
+        jobs.append(job)
+    group = ReleaseGroup(
+        type=ReleaseType.ALBUM,
+        title="Album",
+        artist="A",
+        jobs=jobs,
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    assert [
+        job.filename_template
+        for g in groups
+        for job in g.jobs
+    ] == ["02 - Intro.opus"]
+    assert first.is_file()
+    assert not (folder / "02 - Intro.opus").exists()
+
+
+def test_adopt_existing_skips_empty_target(tmp_path):
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    target = folder / "Song.mkv"
+    target.write_bytes(b"")
+    server = _make_server({"download_folder": str(tmp_path)})
+    job = DownloadJob(url="u", mode=DownloadMode.VIDEO, title="Song")
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 0
+    assert [j.url for g in groups for j in g.jobs] == ["u"]
+    assert target.is_file()
+
+
+def test_adopt_existing_rejects_index_size_mismatch(tmp_path):
+    base = tmp_path / "download"
+    folder = base / "Channel"
+    folder.mkdir(parents=True)
+    existing = folder / "01 - Song.mkv"
+    existing.write_bytes(b"x" * 4)
+    index_path = tmp_path / "integrity_index.json"
+    index = IntegrityIndex(index_path, flush_delay=10.0)
+    index.record("Channel/01 - Song.mkv", duration=42.0, size=999)
+    index.flush()
+    server = _make_server(
+        {"download_folder": str(base)},
+        integrity_index_path=index_path,
+    )
+    job = DownloadJob(url="u", mode=DownloadMode.VIDEO, title="Song")
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 0
+    assert [j.url for g in groups for j in g.jobs] == ["u"]
+    assert existing.is_file()
+    assert not (folder / "Song.mkv").exists()
+
+
+def test_adopt_existing_matches_nfkc_tail(tmp_path):
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    existing = folder / "\uff33\uff4f\uff4e\uff47.mkv"
+    existing.write_bytes(b"x" * 4)
+    server = _make_server({"download_folder": str(tmp_path)})
+    job = DownloadJob(url="u", mode=DownloadMode.VIDEO, title="Song")
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mkv"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    assert (folder / "Song.mkv").is_file()
+    assert not existing.exists()
+
+
+def test_adopt_existing_matches_decorated_title_without_rename(
+    tmp_path,
+):
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    existing = folder / "Song (Official Video).mp3"
+    existing.write_bytes(b"x" * 4)
+    server = _make_server({"download_folder": str(tmp_path)})
+    job = DownloadJob(url="u", mode=DownloadMode.AUDIO, title="Song")
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mp3"
+    group = ReleaseGroup(
+        type=ReleaseType.VARIOUS,
+        title="Channel",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 1
+    assert groups == []
+    assert existing.is_file()
+    assert not (folder / "Song.mp3").exists()
+
+
+def test_adopt_existing_does_not_adopt_overwrite_suffix(tmp_path):
+    folder = tmp_path / "Album"
+    folder.mkdir()
+    existing = folder / "01 - Track 1.mp3"
+    existing.write_bytes(b"x" * 4)
+    server = _make_server({"download_folder": str(tmp_path)})
+    job = DownloadJob(
+        url="u", mode=DownloadMode.AUDIO, title="Track 1"
+    )
+    job.output_dir = str(folder)
+    job.filename_template = "01 - Track 1_1.mp3"
+    group = ReleaseGroup(
+        type=ReleaseType.ALBUM,
+        title="Album",
+        artist="A",
+        jobs=[job],
+    )
+    groups, present = server._adopt_existing([group])
+    assert present == 0
+    assert [j.url for g in groups for j in g.jobs] == ["u"]
+    assert not (folder / "01 - Track 1_1.mp3").exists()
+
+
 def test_collect_startup_session_accepts(tmp_path):
     server = _make_server()
     server._session_path = str(
@@ -989,6 +1317,172 @@ def test_pending_session_items_skip_files_on_disk(tmp_path):
     items = server._pending_session_items(task)
 
     assert [item["url"] for item in items] == ["u2"]
+
+
+def test_pending_session_items_skip_planned_file(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    target = tmp_path / "Artist" / "Album" / "01.mp3"
+    target.parent.mkdir(parents=True)
+    target.write_text("x", encoding="utf-8")
+    task = {
+        "base": str(tmp_path),
+        "releases": [
+            {
+                "jobs": [
+                    {
+                        "url": "u1",
+                        "state": "pending",
+                        "output_dir": "Artist/Album",
+                        "filename_template": "01.mp3",
+                    },
+                    {
+                        "url": "u2",
+                        "state": "pending",
+                        "output_dir": "Artist/Album",
+                        "filename_template": "02.mp3",
+                    },
+                ]
+            }
+        ],
+    }
+
+    items = server._pending_session_items(task)
+
+    assert [item["url"] for item in items] == ["u2"]
+
+
+def test_groups_from_plan_skips_pending_and_cancelled_with_file(
+    tmp_path,
+):
+    server = _make_server({"download_folder": str(tmp_path)})
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    (folder / "01.mp3").write_text("x", encoding="utf-8")
+    (folder / "02.mp3").write_text("x", encoding="utf-8")
+    plan = {
+        "id": "t1",
+        "mode": "audio",
+        "quality": "mp3",
+        "base": str(tmp_path),
+        "context_artist": None,
+        "releases": [
+            {
+                "type": "album",
+                "title": "A",
+                "artist": "B",
+                "jobs": [
+                    {
+                        "url": "pending-done",
+                        "title": "p",
+                        "state": "pending",
+                        "output_dir": "Artist/Album",
+                        "filename_template": "01.mp3",
+                    },
+                    {
+                        "url": "cancelled-done",
+                        "title": "c",
+                        "state": "cancelled",
+                        "output_dir": "Artist/Album",
+                        "filename_template": "02.mp3",
+                    },
+                    {
+                        "url": "pending-missing",
+                        "title": "m",
+                        "state": "pending",
+                        "output_dir": "Artist/Album",
+                        "filename_template": "03.mp3",
+                    },
+                ],
+            }
+        ],
+    }
+
+    groups = server._groups_from_plan(
+        plan, DownloadMode.AUDIO, "mp3"
+    )
+
+    urls = [
+        job.url for group in groups for job in group.jobs
+    ]
+    assert urls == ["pending-missing"]
+
+
+def test_resume_from_session_adopts_same_tail_sibling(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    server._session_path = str(
+        tmp_path / "session_state.json"
+    )
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    (folder / "01 - Song.mp3").write_bytes(b"x" * 4)
+    plan = {
+        "id": "old",
+        "source_url": "src",
+        "mode": "audio",
+        "quality": "mp3",
+        "base": str(tmp_path),
+        "releases": [
+            {
+                "type": "album",
+                "title": "A",
+                "artist": "B",
+                "jobs": [
+                    {
+                        "url": "u",
+                        "title": "Song",
+                        "state": "pending",
+                        "output_dir": "Artist/Album",
+                        "filename_template": "Song.mp3",
+                    }
+                ],
+            }
+        ],
+    }
+
+    server.resume_from_session([plan])
+
+    server._executor.submit.assert_not_called()
+    assert (folder / "Song.mp3").is_file()
+    assert not (folder / "01 - Song.mp3").exists()
+
+
+def test_submit_batch_retry_adopts_job_on_disk(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    folder = tmp_path / "Artist" / "Album"
+    folder.mkdir(parents=True)
+    (folder / "01 - Song.mp3").write_bytes(b"x" * 4)
+    job = DownloadJob(
+        url="u1", mode=DownloadMode.AUDIO, title="Song"
+    )
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mp3"
+    server._save_retry_candidates([(job, "err")])
+
+    server._submit_batch_retry([(job, "err")])
+
+    server._executor.submit.assert_not_called()
+    assert (
+        server._load_retry_candidates(suppress_warnings=True)
+        == []
+    )
+    assert (folder / "Song.mp3").is_file()
+
+
+def test_resume_from_retry_skips_job_on_disk(tmp_path):
+    server = _make_server({"download_folder": str(tmp_path)})
+    folder = tmp_path / "Channel"
+    folder.mkdir()
+    (folder / "Song.mp3").write_bytes(b"x" * 4)
+    job = DownloadJob(
+        url="u", mode=DownloadMode.AUDIO, title="Song"
+    )
+    job.output_dir = str(folder)
+    job.filename_template = "Song.mp3"
+
+    server.resume_from_retry([job])
+
+    server._executor.submit.assert_not_called()
+    server._resolve_executor.submit.assert_not_called()
 
 
 def test_deferred_session_submits_once(tmp_path):
@@ -1059,11 +1553,98 @@ def test_persist_shutdown_state_writes_manifest_on_drain(
     server._persist_shutdown_state()
 
     loaded = server._session.load()
-    assert loaded[0]["state"] == "resolving"
+    assert loaded[0]["state"] == "queued"
     assert loaded[0]["source_url"] == (
         "https://example.com/a"
     )
     assert server._load_retry_candidates() == []
+
+
+def test_submit_download_writes_queued_session_record(tmp_path):
+    server = _make_server()
+    server._session_path = str(tmp_path / "session_state.json")
+
+    task = server._submit_download(
+        "https://example.com/a", DownloadMode.AUDIO, "mp3", None, None
+    )
+
+    loaded = server._session.load()
+    assert loaded[0]["id"] == task.id
+    assert loaded[0]["state"] == "queued"
+    assert loaded[0]["source_url"] == "https://example.com/a"
+
+
+def test_resolve_failure_replaces_queued_record(tmp_path):
+    server = _make_server({"album_sleep_interval": 0})
+    server._session_path = str(tmp_path / "session_state.json")
+    server.resolver.resolve.side_effect = RuntimeError("boom")
+    task = server._submit_download(
+        "https://example.com/a", DownloadMode.AUDIO, "mp3", None, None
+    )
+
+    server._resolve_then_run(
+        task.id, "https://example.com/a", DownloadMode.AUDIO, "mp3", None
+    )
+
+    assert server._session.load() == []
+    records = server._load_retry_candidates(suppress_warnings=True)
+    assert records and records[0]["job"].resolve_failed is True
+
+
+def test_drain_guard_keeps_queued_record(tmp_path):
+    server = _make_server()
+    server._session_path = str(tmp_path / "session_state.json")
+    task = server._submit_download(
+        "https://example.com/a", DownloadMode.AUDIO, "mp3", None, None
+    )
+    server._draining = True
+
+    server._resolve_then_run(
+        task.id, "https://example.com/a", DownloadMode.AUDIO, "mp3", None
+    )
+
+    loaded = server._session.load()
+    assert loaded[0]["state"] == "queued"
+
+
+def test_empty_resolve_removes_queued_record(tmp_path):
+    server = _make_server()
+    server._session_path = str(tmp_path / "session_state.json")
+    server.resolver.resolve.return_value = []
+    task = server._submit_download(
+        "https://example.com/a", DownloadMode.AUDIO, "mp3", None, None
+    )
+
+    server._resolve_then_run(
+        task.id, "https://example.com/a", DownloadMode.AUDIO, "mp3", None
+    )
+
+    assert server._session.load() == []
+
+
+def test_resume_from_session_requeues_record(tmp_path):
+    server = _make_server()
+    server._session_path = str(tmp_path / "session_state.json")
+    server._session.register_task(
+        {
+            "id": "old-id",
+            "source_url": "https://example.com/a",
+            "mode": "audio",
+            "quality": "mp3",
+            "video_sort": None,
+            "context_artist": None,
+            "base": str(tmp_path),
+            "state": "queued",
+            "releases": [],
+        }
+    )
+
+    server.resume_from_session(server._session.load())
+
+    loaded = server._session.load()
+    assert len(loaded) == 1
+    assert loaded[0]["state"] == "queued"
+    assert loaded[0]["source_url"] == "https://example.com/a"
 
 
 def test_unfinished_session_items_counts_pending(tmp_path):
@@ -1273,19 +1854,15 @@ def test_drain_then_stop_invokes_callback(mocker):
     callback.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "value,expected",
-    [(2, 2), (0, 1), (99, 8), ("garbage", 2)],
-)
-def test_resolve_pool_size(value, expected):
-    server = _make_server({"max_concurrent_resolves": value})
-    assert server._resolve_pool_size() == expected
+def test_resolve_pool_size_is_constant():
+    server = _make_server()
+    assert server._resolve_pool_size() == 2
 
 
 def test_download_routes_through_resolve_lane():
     server = _make_server()
 
-    response = server.app.test_client().post("/download", json={"url": "x"})
+    response = server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
 
     assert response.status_code == 202
     server._resolve_executor.submit.assert_called_once()
@@ -1315,6 +1892,26 @@ def test_resolve_then_run_counts_planned_and_hands_off():
     assert server.tasks.get(task.id).status.value == "queued"
 
 
+def test_resolve_then_run_drain_during_resolve_does_not_count_planned():
+    server = _make_server({"album_sleep_interval": 0})
+    group = _make_group(3)
+
+    def resolve_during_drain(*_args, **_kwargs):
+        server._draining = True
+        return [group]
+
+    server.resolver.resolve.side_effect = resolve_during_drain
+    task = server.tasks.create("url", "audio", "mp3")
+
+    server._resolve_then_run(
+        task.id, "url", DownloadMode.AUDIO, "mp3", None
+    )
+
+    server.progress.set_stats.assert_not_called()
+    server._executor.submit.assert_not_called()
+    assert server._batch_planned == 0
+
+
 def test_resolve_then_run_marks_failed_on_resolver_error():
     server = _make_server({"album_sleep_interval": 0})
     server.resolver.resolve.side_effect = RuntimeError("boom")
@@ -1328,6 +1925,88 @@ def test_resolve_then_run_marks_failed_on_resolver_error():
     assert record.status.value == "failed"
     assert "boom" in record.error
     server._executor.submit.assert_not_called()
+
+
+def test_resolve_failure_records_resolve_candidate():
+    server = _make_server({"album_sleep_interval": 0})
+    server.resolver.resolve.side_effect = ConnectionError("no network")
+    task = server.tasks.create("url", "audio", "mp3")
+
+    server._resolve_then_run(
+        task.id, "url", DownloadMode.AUDIO, "mp3", None
+    )
+
+    records = server._load_retry_candidates(suppress_warnings=True)
+    assert len(records) == 1
+    assert records[0]["job"].resolve_failed is True
+    assert records[0]["job"].url == "url"
+    assert records[0]["category"] is FailureCategory.RESOLVE
+
+
+def test_resolve_failure_raises_all_done_prompt():
+    server = _make_server({"album_sleep_interval": 0})
+    server.resolver.resolve.side_effect = ConnectionError("no network")
+    task = server.tasks.create("url", "audio", "mp3")
+
+    server._resolve_then_run(
+        task.id, "url", DownloadMode.AUDIO, "mp3", None
+    )
+
+    server.progress.ask_yn.assert_called_once()
+    logged = [call.args for call in server.progress.log.call_args_list]
+    assert ("error", "  url") in logged
+
+
+def test_resolve_success_prunes_parked_candidate():
+    server = _make_server({"album_sleep_interval": 0})
+    server.resolver.resolve.return_value = [_make_group(1)]
+    placeholder = server._resolve_placeholder_job(
+        "url", DownloadMode.AUDIO, "mp3", None, None
+    )
+    server._save_retry_candidates([(placeholder, "no network")])
+    task = server.tasks.create("url", "audio", "mp3")
+
+    server._resolve_then_run(
+        task.id, "url", DownloadMode.AUDIO, "mp3", None
+    )
+
+    assert server._load_retry_candidates(suppress_warnings=True) == []
+
+
+def test_retry_batch_resubmits_resolve_failed_job():
+    server = _make_server({"album_sleep_interval": 0})
+    url = "https://music.youtube.com/browse/MPADUC"
+    job = DownloadJob(
+        url=url, mode=DownloadMode.AUDIO, title=url,
+        resolve_failed=True,
+    )
+
+    server._submit_batch_retry([(job, "no network")])
+
+    args = server._resolve_executor.submit.call_args.args
+    assert args[0] == server._resolve_then_run
+    assert args[2] == url
+    server._executor.submit.assert_not_called()
+
+
+def test_resolve_failed_record_bypasses_track_url_filter():
+    server = _make_server()
+    parked_url = "https://music.youtube.com/browse/MPADUC"
+    legacy_url = "https://music.youtube.com/browse/MPAOTHER"
+    parked = DownloadJob(
+        url=parked_url, mode=DownloadMode.AUDIO, title=parked_url,
+        resolve_failed=True,
+    )
+    legacy = DownloadJob(
+        url=legacy_url, mode=DownloadMode.AUDIO, title=legacy_url,
+    )
+
+    server._save_retry_candidates(
+        [(parked, "no network"), (legacy, "no network")]
+    )
+
+    records = server._load_retry_candidates(suppress_warnings=True)
+    assert [record["job"].url for record in records] == [parked_url]
 
 
 def test_run_task_precount_skips_planned_stats():
@@ -1378,6 +2057,16 @@ def test_album_sleep_seconds(value, expected):
     assert server._album_sleep_seconds() == expected
 
 
+# --------------------------------------------------------- _group_window
+@pytest.mark.parametrize(
+    "value,expected",
+    [(4, 4), (0, 1), ("garbage", 2), (99, 8)],
+)
+def test_group_window_reads_config(value, expected):
+    server = _make_server({"release_group_window": value})
+    assert server._group_window() == expected
+
+
 # ---------------------------------------------------------------- shutdown
 def test_shutdown_calls_dependencies():
     server = _make_server()
@@ -1426,8 +2115,10 @@ def test_run_calls_app_run():
 
 # ------------------------------------------------------- _is_allowed_origin
 def test_is_allowed_origin():
-    assert _is_allowed_origin("https://youtube.com") is True
+    assert _is_allowed_origin("https://youtube.com") is False
+    assert _is_allowed_origin("https://music.youtube.com") is False
     assert _is_allowed_origin("moz-extension://x") is True
+    assert _is_allowed_origin("chrome-extension://x") is True
     assert _is_allowed_origin("https://evil.com") is False
     assert _is_allowed_origin("") is False
 
@@ -1492,7 +2183,7 @@ def test_maybe_notify_all_done_warns_while_running_with_failures(tmp_path):
         if call.args[0] == "warning"
     ]
     assert any(
-        "queued — waiting for" in w and "task" in w
+        "waiting for retry —" in w and "task" in w
         for w in warnings
     )
 
@@ -1510,7 +2201,7 @@ def test_maybe_notify_all_done_warns_once_per_failed_count(tmp_path):
     first_count = sum(
         1 for c in server.progress.log.call_args_list
         if c.args[0] == "warning"
-        and "queued — waiting" in c.args[1]
+        and "waiting for retry —" in c.args[1]
     )
     assert first_count == 1
     # Same state → no new warning
@@ -1518,7 +2209,7 @@ def test_maybe_notify_all_done_warns_once_per_failed_count(tmp_path):
     second_count = sum(
         1 for c in server.progress.log.call_args_list
         if c.args[0] == "warning"
-        and "queued — waiting" in c.args[1]
+        and "waiting for retry —" in c.args[1]
     )
     assert second_count == 1
     # New failure → new warning (epoch is bumped by _persist_failures)
@@ -1528,7 +2219,7 @@ def test_maybe_notify_all_done_warns_once_per_failed_count(tmp_path):
     third_count = sum(
         1 for c in server.progress.log.call_args_list
         if c.args[0] == "warning"
-        and "queued — waiting" in c.args[1]
+        and "waiting for retry —" in c.args[1]
     )
     assert third_count == 2
 
@@ -1541,7 +2232,7 @@ def test_maybe_notify_all_done_no_running_warning_when_no_failures(
     server.tasks.create("u", "audio", "mp3")  # running/queued
     server._maybe_notify_all_done()
     assert not any(
-        "queued — waiting" in str(c.args[1] if len(c.args) > 1 else "")
+        "waiting for retry —" in str(c.args[1] if len(c.args) > 1 else "")
         for c in server.progress.log.call_args_list
     )
 
@@ -1552,14 +2243,14 @@ def test_submit_download_resets_running_warning(tmp_path):
     server._all_done_notified = True
     server._last_warned_epoch = 5
     server.app.test_client().post(
-        "/download", json={"url": "x"}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x"}
     )
     assert server._last_warned_epoch == -1
 
 
 def test_on_failed_does_not_invoke_maybe_notify_all_done(mocker):
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False}
+        {"album_sleep_interval": 0, "batch_retry_passes": 0}
     )
     group = _make_group(1)
     server.resolver.resolve.return_value = [group]
@@ -1597,7 +2288,7 @@ def test_stale_task_failure_triggers_all_done():
 
 def test_on_failed_emits_pending_warning_without_full_snapshot(mocker):
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False}
+        {"album_sleep_interval": 0, "batch_retry_passes": 0}
     )
     group = _make_group(1)
     server.resolver.resolve.return_value = [group]
@@ -1640,7 +2331,7 @@ def test_maybe_notify_all_done_skipped_when_shutdown():
 def test_post_download_resets_all_done_notified():
     server = _make_server()
     server._all_done_notified = True
-    server.app.test_client().post("/download", json={"url": "x"})
+    server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
     assert server._all_done_notified is False
 
 
@@ -1692,14 +2383,18 @@ def test_handle_failed_message_carries_category():
         for call in server.progress.log.call_args_list
         if len(call.args) >= 2
     ]
-    assert any("[timeout]" in message for message in messages)
+    assert any(
+        message == "Couldn't download t: the download timed out"
+        for message in messages
+    )
+    assert not any("[timeout]" in message for message in messages)
 
 
 def test_short_error_bot():
     assert RipthecaServer._short_error(
         FailureCategory.BOT,
         "Sign in to confirm you're not a bot",
-    ) == "requires cookies"
+    ) == "cookies required"
 
 
 def test_short_error_403():
@@ -1766,8 +2461,7 @@ def test_retry_pass_skips_bot_failures():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -1792,8 +2486,7 @@ def test_retry_pass_mixed_failures():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(2)
@@ -1831,8 +2524,7 @@ def test_retry_pass_preserves_bot_failures():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -1866,8 +2558,7 @@ def test_retry_pass_skips_conversion_failures():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -1908,8 +2599,7 @@ def test_short_error_postprocess():
 def test_retry_pass_skips_postprocess_failures():
     server = _make_server({
         "album_sleep_interval": 0,
-        "retry_failed_pass": True,
-        "retry_failed_attempts": 1,
+        "batch_retry_passes": 1,
     })
     group = _make_group(1)
     server.resolver.resolve.return_value = [group]
@@ -1942,6 +2632,21 @@ def test_non_retryable_excludes_transient_categories():
     assert FailureCategory.UNKNOWN not in _NON_RETRYABLE
 
 
+def test_geo_blocked_is_non_retryable_and_labelled():
+    assert FailureCategory.GEO_BLOCKED in _NON_RETRYABLE
+    assert FailureCategory.NETWORK not in _NON_RETRYABLE
+    assert RipthecaServer._short_error(
+        FailureCategory.GEO_BLOCKED,
+        "yt-dlp geo-blocked for https://x: ERROR: [youtube] abc: "
+        "The uploader has not made this video available in your "
+        "country",
+    ) == "geo-blocked"
+    assert RipthecaServer._short_error(
+        FailureCategory.NETWORK,
+        "yt-dlp network error for https://x: last",
+    ) == "network error"
+
+
 def test_short_error_format_not_available():
     assert RipthecaServer._short_error(
         FailureCategory.FORMAT_UNAVAILABLE,
@@ -1952,12 +2657,60 @@ def test_short_error_format_not_available():
     ) == "format not available"
 
 
+def test_short_error_js_runtime_label():
+    assert RipthecaServer._short_error(
+        FailureCategory.JS_RUNTIME,
+        "yt-dlp JS challenge failed for u",
+    ) == "JS challenge failed"
+
+
+def test_category_reason_covers_every_label():
+    from server.app import _CATEGORY_LABELS, _CATEGORY_REASONS
+
+    assert set(_CATEGORY_REASONS) == set(_CATEGORY_LABELS)
+
+
+def test_failure_line_uses_reason_not_token():
+    line = RipthecaServer._failure_line(
+        "Song",
+        FailureCategory.HTTP_403,
+        "yt-dlp HTTP 403 for u",
+    )
+    assert line == (
+        "Couldn't download Song: the server returned HTTP 403"
+    )
+    assert "[http403]" not in line
+
+
+def test_failure_line_unknown_falls_back_to_parsed_error():
+    line = RipthecaServer._failure_line(
+        "Song",
+        FailureCategory.UNKNOWN,
+        "some fatal thing happened. more detail",
+    )
+    assert line == (
+        "Couldn't download Song: some fatal thing happened"
+    )
+
+
+def test_category_summary_uses_noun_labels():
+    server = _make_server()
+    records = [
+        {"category": FailureCategory.BOT},
+        {"category": FailureCategory.BOT},
+        {"category": FailureCategory.HTTP_403},
+    ]
+    assert (
+        server._category_summary(records)
+        == "2 × cookies required, 1 × HTTP 403"
+    )
+
+
 def test_retry_pass_skips_format_unavailable():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(1)
@@ -1995,8 +2748,7 @@ def test_retry_pass_mixed_bot_conversion_no_attempts():
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         }
     )
     group = _make_group(2)
@@ -2058,7 +2810,7 @@ def test_post_download_resets_when_notified(mocker):
     server._all_done_notified = True
     server._batch_planned = 100
     set_stats = mocker.patch.object(server.progress, "set_stats")
-    server.app.test_client().post("/download", json={"url": "x"})
+    server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
     assert server._batch_planned == 0
     assert server._all_done_notified is False
     set_stats.assert_called_once_with(planned=0, done=0, failed=0)
@@ -2069,7 +2821,7 @@ def test_post_download_no_reset_when_active(mocker):
     server._all_done_notified = False
     server._batch_planned = 100
     set_stats = mocker.patch.object(server.progress, "set_stats")
-    server.app.test_client().post("/download", json={"url": "x"})
+    server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
     assert server._batch_planned == 100
     assert server._all_done_notified is False
     set_stats.assert_not_called()
@@ -2278,7 +3030,23 @@ def test_collect_startup_retry_yes_returns_jobs(tmp_path):
     jobs = server.collect_startup_retry()
 
     assert [job.url for job in jobs] == ["u0"]
-    assert not path.exists()
+    # Accepted jobs stay in the queue until a per-job success prunes them.
+    assert path.exists()
+    assert len(server._load_retry_candidates()) == 1
+
+
+def test_startup_retry_accept_then_shutdown_keeps_queue(tmp_path):
+    path = tmp_path / "retry_candidates.json"
+    server = _make_server(retry_path=path)
+    server._save_retry_candidates([_failed_job()])
+    server.progress.ask_yn.return_value = True
+
+    jobs = server.collect_startup_retry()
+    server._shutdown_event.set()
+    server.resume_from_retry(jobs)
+
+    assert path.exists()
+    assert len(server._load_retry_candidates()) == 1
 
 
 def test_collect_startup_retry_no_discards_file(tmp_path):
@@ -2296,7 +3064,7 @@ def test_collect_startup_retry_no_discards_file(tmp_path):
 def test_run_task_failure_persists_retry_queue(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False},
+        {"album_sleep_interval": 0, "batch_retry_passes": 0},
         retry_path=path,
     )
     group = _make_group(1)
@@ -2322,7 +3090,7 @@ def test_run_task_failure_persists_retry_queue(tmp_path):
 def test_run_task_persists_failures_with_debounce(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False},
+        {"album_sleep_interval": 0, "batch_retry_passes": 0},
         retry_path=path,
     )
     group = _make_group(2)
@@ -2358,8 +3126,7 @@ def test_run_task_incremental_persist_dedupes_retry_failures(
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         },
         retry_path=path,
     )
@@ -2385,7 +3152,7 @@ def test_run_task_incremental_persist_dedupes_retry_failures(
 def test_on_complete_prunes_retry_candidate(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False},
+        {"album_sleep_interval": 0, "batch_retry_passes": 0},
         retry_path=path,
     )
     album_job = DownloadJob(
@@ -2429,8 +3196,7 @@ def test_on_complete_prunes_retry_candidate_on_retry_pass(tmp_path):
     server = _make_server(
         {
             "album_sleep_interval": 0,
-            "retry_failed_pass": True,
-            "retry_failed_attempts": 1,
+            "batch_retry_passes": 1,
         },
         retry_path=path,
     )
@@ -2465,7 +3231,7 @@ def test_on_complete_prunes_retry_candidate_on_retry_pass(tmp_path):
 def test_on_complete_removes_failed_track_from_origin_task(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(
-        {"album_sleep_interval": 0, "retry_failed_pass": False},
+        {"album_sleep_interval": 0, "batch_retry_passes": 0},
         retry_path=path,
     )
     group = _make_group(1)
@@ -2503,7 +3269,7 @@ def test_flush_pending_tasks_persists_remainder_fields(tmp_path, mocker):
     response = client.post(
         "/download",
         json={
-            "url": "q1",
+            "url": "https://www.youtube.com/watch?v=q1",
             "mode": "audio",
             "quality": "opus",
             "context_artist": "Scriptz",
@@ -2513,7 +3279,7 @@ def test_flush_pending_tasks_persists_remainder_fields(tmp_path, mocker):
     response = client.post(
         "/download",
         json={
-            "url": "q2",
+            "url": "https://www.youtube.com/watch?v=q2",
             "mode": "video",
             "quality": "1080p",
             "video_sort": "res,br",
@@ -2537,12 +3303,29 @@ def test_flush_pending_tasks_persists_remainder_fields(tmp_path, mocker):
     records = server._load_retry_candidates()
     assert len(records) == 1
     rec = records[0]
-    assert rec["job"].url == "q2"
+    assert rec["job"].url == "https://www.youtube.com/watch?v=q2"
     assert rec["job"].mode == DownloadMode.VIDEO
     assert rec["job"].video_quality == VideoQuality("1080p")
     assert rec["job"].video_sort == "res,br"
     assert rec["job"].context_artist == "Artist"
+    assert rec["job"].resolve_failed is True
     assert rec["error"] == "server shutdown before start"
+
+
+def test_resume_from_retry_resubmits_pending_placeholder():
+    server = _make_server({"album_sleep_interval": 0})
+    url = "https://music.youtube.com/browse/MPADUC"
+    job = DownloadJob(
+        url=url, mode=DownloadMode.AUDIO, title=url,
+        resolve_failed=True,
+    )
+
+    server.resume_from_retry([job])
+
+    args = server._resolve_executor.submit.call_args.args
+    assert args[0] == server._resolve_then_run
+    assert args[2] == url
+    server._executor.submit.assert_not_called()
 
 
 def test_remove_retry_candidate_noop_when_missing(tmp_path):
@@ -2562,7 +3345,7 @@ def test_download_queues_silently_during_startup_prompt():
     server._enter_prompt("startup")
 
     response = server.app.test_client().post(
-        "/download", json={"url": "x"}
+        "/download", json={"url": "https://www.youtube.com/watch?v=x"}
     )
 
     assert response.status_code == 202
@@ -2579,7 +3362,7 @@ def test_download_queues_silently_during_startup_prompt():
 def test_flush_pending_tasks_submits_queued_requests():
     server = _make_server()
     server._enter_prompt("startup")
-    server.app.test_client().post("/download", json={"url": "x"})
+    server.app.test_client().post("/download", json={"url": "https://www.youtube.com/watch?v=x"})
     server._exit_prompt()
 
     server.flush_pending_tasks()
@@ -2741,6 +3524,33 @@ def test_sync_f3_hint_keeps_user_pause():
     server.progress.set_hotkey_hint.assert_not_called()
 
 
+def test_sync_f3_hint_pushes_cooldown_deadline():
+    server = _make_server()
+    server.progress = Mock()
+    server.downloader = Mock()
+    server.downloader.is_paused.return_value = False
+    server.downloader.is_rate_limited.return_value = True
+    deadline = time.time() + 600
+    server.downloader.rate_limit_until.return_value = deadline
+
+    server._sync_f3_hint()
+
+    pushed = server.progress.set_pause_deadline.call_args.args[0]
+    assert pushed == pytest.approx(deadline, abs=1)
+
+
+def test_sync_f3_hint_clears_deadline_on_user_pause():
+    server = _make_server()
+    server.progress = Mock()
+    server.downloader = Mock()
+    server.downloader.is_paused.return_value = True
+    server.downloader.is_rate_limited.return_value = True
+
+    server._sync_f3_hint()
+
+    server.progress.set_pause_deadline.assert_called_once_with(None)
+
+
 def test_maybe_notify_all_done_prompts_on_batch_failures(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(retry_path=path)
@@ -2754,9 +3564,10 @@ def test_maybe_notify_all_done_prompts_on_batch_failures(tmp_path):
     server._maybe_notify_all_done()
 
     server._executor.submit.assert_called_once()
+    server.progress.retire_finished.assert_called_once()
     groups = server._executor.submit.call_args.args[7]
     assert [j.url for j in groups[0].jobs] == ["u0"]
-    assert groups[0].title == "retry"
+    assert groups[0].title == "Retry"
     assert server._all_done_notified is False
     logged = [
         call.args[1]
@@ -3025,12 +3836,16 @@ def test_shutdown_persists_pending_tasks(tmp_path):
     path = tmp_path / "retry_candidates.json"
     server = _make_server(retry_path=path)
     server._enter_prompt("startup")
-    server.app.test_client().post("/download", json={"url": "q1"})
+    server.app.test_client().post(
+        "/download", json={"url": "https://www.youtube.com/watch?v=q1"}
+    )
 
     server.shutdown()
 
     records = server._load_retry_candidates()
-    assert [r["job"].url for r in records] == ["q1"]
+    assert [r["job"].url for r in records] == [
+        "https://www.youtube.com/watch?v=q1"
+    ]
     assert records[0]["job"].mode == DownloadMode.AUDIO
     assert server._pending_tasks == []
 
@@ -3065,7 +3880,11 @@ def test_flush_pending_tasks_persists_remainder_on_shutdown(
     server = _make_server(retry_path=path)
     server._enter_prompt("startup")
     client = server.app.test_client()
-    for url in ("q1", "q2", "q3"):
+    for url in (
+        "https://www.youtube.com/watch?v=q1",
+        "https://www.youtube.com/watch?v=q2",
+        "https://www.youtube.com/watch?v=q3",
+    ):
         response = client.post("/download", json={"url": url})
         assert response.status_code == 202
     server._exit_prompt()
@@ -3083,14 +3902,19 @@ def test_flush_pending_tasks_persists_remainder_on_shutdown(
 
     server.flush_pending_tasks()
 
-    assert submitted == ["q1"]
+    assert submitted == ["https://www.youtube.com/watch?v=q1"]
     records = server._load_retry_candidates()
-    assert sorted(r["job"].url for r in records) == ["q2", "q3"]
+    assert sorted(r["job"].url for r in records) == [
+        "https://www.youtube.com/watch?v=q2",
+        "https://www.youtube.com/watch?v=q3",
+    ]
     assert [r["error"] for r in records] == [
         "server shutdown before start",
         "server shutdown before start",
     ]
-    assert "q1" not in {r["job"].url for r in records}
+    assert "https://www.youtube.com/watch?v=q1" not in {
+        r["job"].url for r in records
+    }
     assert server._pending_tasks == []
 
 
@@ -3186,6 +4010,6 @@ def test_warn_uses_epoch_not_count(tmp_path):
     warnings = [
         c.args[1]
         for c in server.progress.log.call_args_list
-        if c.args[0] == "warning" and "queued — waiting" in c.args[1]
+        if c.args[0] == "warning" and "waiting for retry —" in c.args[1]
     ]
     assert len(warnings) == 2

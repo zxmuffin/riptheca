@@ -81,6 +81,15 @@ class IProgressReporter(ABC):
         """Close a scope (no-op by default)."""
         pass
 
+    def retire_finished(self) -> None:
+        """Drop finished scope and file rows (no-op by default).
+
+        Called when a user-prompted retry starts a new attempt: the
+        previous attempt's failure counters must not stay on screen
+        next to the retry.
+        """
+        pass
+
     @abstractmethod
     def log(
         self,

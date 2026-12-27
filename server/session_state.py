@@ -106,9 +106,14 @@ class SessionStore:
             plan = json.loads(
                 plan_path.read_text(encoding="utf-8")
             )
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
             logger.warning(
                 "session plan unreadable: %s", exc
+            )
+            return None
+        except ValueError as exc:
+            logger.warning(
+                "session plan corrupt: %s", exc
             )
             self._quarantine(plan_path)
             return None

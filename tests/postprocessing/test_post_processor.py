@@ -63,7 +63,7 @@ def test_video_mode_is_noop(mocker):
 
 def test_embed_metadata_disabled_still_embeds_cover(mocker):
     processor, injector, thumbnails, _ = make_processor(
-        mocker, {"embed_metadata": False}
+        mocker, {"general_embed_metadata": False}
     )
 
     processor.process("song.mp3", make_job(), set())
@@ -75,7 +75,7 @@ def test_embed_metadata_disabled_still_embeds_cover(mocker):
 
 def test_embed_thumbnail_disabled_keeps_tags(mocker):
     processor, injector, thumbnails, _ = make_processor(
-        mocker, {"embed_thumbnail_mp3": False}
+        mocker, {"music_embed_thumbnail_mp3": False}
     )
 
     processor.process("song.mp3", make_job(), set())
@@ -97,12 +97,12 @@ def test_missing_thumbnail_url_warns_and_skips_cover(mocker):
 
 
 def test_should_crop_for_album(mocker):
-    processor, *_ = make_processor(mocker, {"crop_thumbnail": False})
+    processor, *_ = make_processor(mocker, {"video_to_audio_crop_thumbnail": False})
     assert processor._should_crop(make_job(release_type=ReleaseType.ALBUM)) is True
 
 
 def test_should_crop_for_music_url(mocker):
-    processor, *_ = make_processor(mocker, {"crop_thumbnail": False})
+    processor, *_ = make_processor(mocker, {"video_to_audio_crop_thumbnail": False})
     job = make_job(url="https://music.youtube.com/watch?v=abc")
     assert processor._should_crop(job) is True
 
@@ -113,7 +113,7 @@ def test_should_crop_video_default_true(mocker):
 
 
 def test_should_crop_video_disabled(mocker):
-    processor, *_ = make_processor(mocker, {"crop_thumbnail": False})
+    processor, *_ = make_processor(mocker, {"video_to_audio_crop_thumbnail": False})
     assert processor._should_crop(make_job()) is False
 
 
@@ -151,7 +151,7 @@ def test_opus_not_embedded_by_default_but_cover_saved(mocker):
 
 def test_opus_embedded_when_enabled(mocker):
     processor, _, thumbnails, _ = make_processor(
-        mocker, {"embed_thumbnail_opus": True}
+        mocker, {"music_embed_thumbnail_opus": True}
     )
 
     processor.process(
@@ -280,7 +280,7 @@ def test_group_cover_error_is_swallowed(mocker):
 
 def test_group_cover_skipped_when_embedding_disabled(mocker):
     processor, _, thumbnails, _ = make_processor(
-        mocker, {"embed_thumbnail_mp3": False}
+        mocker, {"music_embed_thumbnail_mp3": False}
     )
     job = make_job(
         url="https://music.youtube.com/watch?v=abc",
@@ -292,3 +292,67 @@ def test_group_cover_skipped_when_embedding_disabled(mocker):
 
     thumbnails.get_or_fetch.assert_not_called()
     thumbnails.save_as_png.assert_not_called()
+
+
+def test_opus_embedded_when_mp3_disabled(mocker):
+    processor, _, thumbnails, _ = make_processor(
+        mocker,
+        {
+            "music_embed_thumbnail_mp3": False,
+            "music_embed_thumbnail_opus": True,
+        },
+    )
+
+    processor.process(
+        "song.opus",
+        make_job(audio_format=AudioFormat.OPUS),
+        set(),
+    )
+
+    thumbnails.embed_into_file.assert_called_once_with("song.opus", b"thumb")
+
+
+def test_fetch_thumbnail_opus_enabled_with_mp3_disabled(mocker):
+    processor, _, thumbnails, _ = make_processor(
+        mocker,
+        {
+            "music_embed_thumbnail_mp3": False,
+            "music_embed_thumbnail_opus": True,
+        },
+    )
+
+    job = make_job(audio_format=AudioFormat.OPUS)
+
+    assert processor.fetch_thumbnail(job) == b"thumb"
+    thumbnails.get_or_fetch.assert_called_once()
+
+
+def test_fetch_thumbnail_mp3_disabled_skips(mocker):
+    processor, _, thumbnails, _ = make_processor(
+        mocker, {"music_embed_thumbnail_mp3": False}
+    )
+
+    job = make_job(audio_format=AudioFormat.MP3)
+
+    assert processor.fetch_thumbnail(job) is None
+    thumbnails.get_or_fetch.assert_not_called()
+
+
+def test_group_cover_saved_when_only_opus_enabled(mocker):
+    processor, _, thumbnails, _ = make_processor(
+        mocker,
+        {
+            "music_embed_thumbnail_mp3": False,
+            "music_embed_thumbnail_opus": True,
+        },
+    )
+    job = make_job(
+        url="https://music.youtube.com/watch?v=abc",
+        release_type=ReleaseType.VARIOUS,
+        output_dir="/mix",
+        audio_format=AudioFormat.OPUS,
+    )
+
+    processor.write_group_cover(make_group([job]), "/mix")
+
+    thumbnails.save_as_png.assert_called_once_with("/mix", b"thumb")

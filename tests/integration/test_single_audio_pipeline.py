@@ -68,7 +68,7 @@ def test_single_audio_youtube_url_sorter_path(pipeline, mocker):
 
 
 def test_single_audio_include_release_date_rename(pipeline, mocker):
-    pipeline["config"].set("filenames_include_release_date", True)
+    pipeline["config"].set("video_date_prefix_standalone", True)
     _setup_run(mocker)
     pipeline["ytmusic_client"].get_song.return_value = {}
     install_popen(mocker, dates={"Song": "20210810"})

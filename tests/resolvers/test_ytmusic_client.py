@@ -198,6 +198,25 @@ def test_collect_browse_ids_from_music_shelf_renderer():
     assert _collect_browse_ids(node) == ["MPREb_x"]
 
 
+def test_continuation_token_collects_ids_in_one_walk():
+    response = {
+        "contents": [
+            {"browseId": "MPREb_a"},
+            {"browseId": "MPREb_b"},
+            {"browseId": "MPREb_a"},
+        ],
+        "continuationItemRenderer": {
+            "continuationEndpoint": {
+                "continuationCommand": {"token": "tok"}
+            }
+        },
+    }
+    ids = []
+    token = _continuation_token(response, ids=ids)
+    assert token == "tok"
+    assert ids == ["MPREb_a", "MPREb_b"]
+
+
 # --- _detect_category -----------------------------------------
 
 def test_detect_category_ignores_new_releases():

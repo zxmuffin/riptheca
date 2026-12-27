@@ -454,6 +454,17 @@ def test_main_wiring(wired):
     } <= set(server_kwargs)
 
 
+def test_main_wires_resolve_cache_ttl(wired):
+    wired["config"].get.side_effect = (
+        lambda key, default=None: 5
+        if key == "cache_resolve_ttl_minutes"
+        else default
+    )
+    assert main_module.main() == 0
+    router_kwargs = wired["Router"].call_args.kwargs
+    assert router_kwargs["cache_ttl_seconds"] == 300
+
+
 def test_main_call_order(wired, monkeypatch):
     order = []
 
@@ -596,7 +607,8 @@ def test_open_download_folder_missing_logs_warning(
         config, progress
     ) is False
     progress.log.assert_called_once_with(
-        "warning", f"Download folder not found: {missing}"
+        "warning",
+        f"The download folder doesn't exist: {missing}",
     )
     opener.assert_not_called()
 
@@ -618,8 +630,7 @@ def test_open_download_folder_without_startfile(
     ) is False
     progress.log.assert_called_once_with(
         "warning",
-        "Opening the download folder is only supported "
-        "on Windows",
+        "Opening the download folder only works on Windows",
     )
 
 
@@ -676,7 +687,7 @@ def test_prepare_download_folder_falls_back_on_oserror(
     assert folder == str(fallback)
     assert fallback.is_dir()
     assert notice is not None and notice[0] == "warning"
-    assert "Falling back" in notice[1]
+    assert "Using" in notice[1] and "instead" in notice[1]
     config.set.assert_called_once_with(
         "download_folder", str(fallback), save=False
     )
@@ -764,48 +775,42 @@ def test_main_f3_probes_during_rate_limit_pause(wired):
     )
 
 
-class _ImmediateTimer:
-    def __init__(self, interval, function):
-        self.function = function
-
-    def start(self):
-        self.function()
-
-    def cancel(self):
-        pass
-
-
-def test_main_registers_concurrency_hotkeys(wired, monkeypatch):
-    monkeypatch.setattr(
-        main_module.threading,
-        "Timer",
-        _ImmediateTimer,
-    )
+def test_main_pacing_hotkeys_cycle_profiles(wired):
     downloader = wired["YTDLPDownloader"].return_value
-    downloader.concurrency.return_value = 4
     assert main_module.main() == 0
     reporter = wired["RichReporter"].return_value
     by_key = {
         call.args[0]: call
         for call in reporter.register_hotkey.call_args_list
     }
+    assert by_key["f4"].args[1] == "F4/F5 Pacing [low]"
     assert by_key["f5"].args[1] == ""
-    inc = by_key["f5"].args[2]
+    config = wired["config"]
+    forward = by_key["f5"].args[2]
+    backward = by_key["f4"].args[2]
 
-    inc()
-
-    wired["config"].set.assert_called_with(
-        "max_concurrent_downloads", 5, save=False
+    config.set_session_overrides.assert_called_once_with(
+        main_module.pacing.PROFILES["low"]
     )
-    downloader.set_concurrency.assert_called_with(5)
+    downloader.refresh_pacing.assert_called_once()
+
+    forward()
+
+    config.set_session_overrides.assert_called_with(
+        main_module.pacing.PROFILES["medium"]
+    )
+    config.flush.assert_not_called()
     reporter.set_hotkey_hint.assert_called_with(
-        "f4", "F4/F5 Concurrency [5]"
+        "f4", "F4/F5 Pacing [medium]"
     )
-    wired["config"].flush.assert_called_once()
     reporter.log.assert_any_call(
-        "milestone",
-        "The number of concurrent downloads is set to: 5",
+        "milestone", "Pacing profile: medium"
     )
+
+    backward()
+    backward()
+
+    config.clear_session_overrides.assert_called_once()
 
 
 def test_main_quit_line_reports_clean_exit(wired, monkeypatch):

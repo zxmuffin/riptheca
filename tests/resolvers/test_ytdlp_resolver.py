@@ -49,6 +49,19 @@ def playlist_payload(entries, **extra):
     return json.dumps(payload)
 
 
+def test_resolver_passes_shared_retry_trio(mocker):
+    resolver, run = make_resolver(mocker)
+    resolver.resolve(
+        "https://www.youtube.com/watch?v=abc",
+        DownloadMode.AUDIO,
+        "mp3",
+    )
+    args = args_of(run)
+    assert args[args.index("--retries") + 1] == "3"
+    assert args[args.index("--fragment-retries") + 1] == "3"
+    assert args[args.index("--extractor-retries") + 1] == "2"
+
+
 # --- command flags -------------------------------------------------
 
 def test_watch_url_uses_no_playlist(mocker):
@@ -439,8 +452,62 @@ def test_playlist_parsed(mocker):
     assert len(groups) == 1
     assert groups[0].type == ReleaseType.VARIOUS
     assert groups[0].jobs[0].release_type == ReleaseType.VARIOUS
-    assert groups[0].jobs[0].track_number == 1
-    assert groups[0].jobs[1].track_number == 2
+    assert groups[0].jobs[0].track_number is None
+    assert groups[0].jobs[1].track_number is None
+    assert groups[0].jobs[0].is_playlist is True
+    assert groups[0].jobs[1].is_playlist is True
+
+
+def test_channel_listing_is_not_a_playlist(mocker):
+    resolver, run = make_resolver(
+        mocker,
+        stdout=playlist_payload(
+            [{"url": "https://www.youtube.com/watch?v=a", "title": "A"}]
+        ),
+    )
+    groups = resolver.resolve(
+        "https://www.youtube.com/@MaphraMusic",
+        DownloadMode.VIDEO,
+        "360p",
+    )
+    job = groups[0].jobs[0]
+    assert job.release_type == ReleaseType.VARIOUS
+    assert job.track_number is None
+    assert job.is_playlist is False
+
+
+def test_channel_title_strips_video_suffix(mocker):
+    for suffix in (" - Video", " - Videos"):
+        resolver, _ = make_resolver(
+            mocker,
+            stdout=playlist_payload(
+                [{"url": "https://www.youtube.com/watch?v=a", "title": "A"}],
+                title=f"Maphra{suffix}",
+            ),
+        )
+        groups = resolver.resolve(
+            "https://www.youtube.com/@Maphra",
+            DownloadMode.VIDEO,
+            "360p",
+        )
+        assert groups[0].title == "Maphra"
+        assert groups[0].jobs[0].album == "Maphra"
+
+
+def test_playlist_title_keeps_video_suffix(mocker):
+    resolver, _ = make_resolver(
+        mocker,
+        stdout=playlist_payload(
+            [{"url": "https://www.youtube.com/watch?v=a", "title": "A"}],
+            title="Best - Videos",
+        ),
+    )
+    groups = resolver.resolve(
+        "https://www.youtube.com/playlist?list=PLxyz",
+        DownloadMode.AUDIO,
+        "mp3",
+    )
+    assert groups[0].title == "Best - Videos"
 
 
 def test_playlist_empty_returns_empty(mocker):
@@ -739,6 +806,7 @@ def test_env_contains_bin_dir_first(mocker):
     assert env["PATH"].startswith(
         str(resolver.bin_dir) + os.pathsep
     )
+    assert env["PYTHONIOENCODING"] == "utf-8"
 
 
 def test_enrich_video_inherited_noop():

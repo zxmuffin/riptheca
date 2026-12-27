@@ -18,6 +18,10 @@ from resolvers.base import make_quality
 
 logger = logging.getLogger(__name__)
 
+# Channel tab titles arrive as "<Channel> - Videos"; the folder name
+# should keep only the channel name.
+_CHANNEL_VIDEO_SUFFIX = re.compile(r"\s+-\s+Videos?$", re.IGNORECASE)
+
 
 class YTDLPResolver(IResolver):
     """Resolves YouTube URLs (videos, playlists, mixes) via yt-dlp."""
@@ -52,6 +56,7 @@ class YTDLPResolver(IResolver):
             "--no-warnings",
             "--no-progress",
         ]
+        args += ytdlp_cli.retry_args(self.config)
         args += ytdlp_cli.base_args(self.bin_dir)
 
         if "watch?v=" in url:
@@ -72,15 +77,14 @@ class YTDLPResolver(IResolver):
             result = subprocess.run(
                 args,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 check=True,
                 env=self._get_env(),
                 timeout=timeout,
             )
         except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
+            stderr = ytdlp_cli.decode_child_output(
+                exc.stderr or b""
+            ).strip()
             last_line = (
                 stderr.splitlines()[-1] if stderr else "unknown error"
             )
@@ -95,14 +99,20 @@ class YTDLPResolver(IResolver):
             ) from exc
 
         try:
-            data = json.loads(result.stdout)
+            data = json.loads(
+                ytdlp_cli.decode_child_output(result.stdout)
+            )
         except json.JSONDecodeError as exc:
             raise RuntimeError(
                 f"yt-dlp returned invalid JSON: {exc}"
             ) from exc
 
         if data.get("_type") == "playlist":
-            groups = self._parse_playlist(data, mode, quality)
+            groups = self._parse_playlist(
+                data, mode, quality,
+                is_playlist="list=" in url,
+                is_channel=self._is_channel_url(url),
+            )
         else:
             groups = [self._parse_single_video(data, mode, quality)]
 
@@ -171,14 +181,32 @@ class YTDLPResolver(IResolver):
         )
         return not any(marker in low for marker in markers)
 
+    @staticmethod
+    def _is_channel_url(url: str) -> bool:
+        """True for a YouTube channel page URL (not a playlist)."""
+        low = url.lower()
+        return any(
+            marker in low
+            for marker in ("/@", "/channel/", "/c/", "/user/")
+        )
+
     def _parse_playlist(
         self,
         data: dict,
         mode: DownloadMode,
         quality: str,
+        *,
+        is_playlist: bool = False,
+        is_channel: bool = False,
     ) -> List[ReleaseGroup]:
         audio_format, video_quality = make_quality(mode, quality)
         playlist_title = data.get("title") or "Unknown Album"
+        if is_channel:
+            stripped = _CHANNEL_VIDEO_SUFFIX.sub(
+                "", playlist_title
+            ).strip()
+            if stripped:
+                playlist_title = stripped
         playlist_artist = (
             data.get("uploader")
             or data.get("channel")
@@ -188,7 +216,7 @@ class YTDLPResolver(IResolver):
 
         jobs: List[DownloadJob] = []
         entries = data.get("entries") or []
-        for i, entry in enumerate(entries, start=1):
+        for entry in entries:
             if not entry:
                 continue
             raw_url = entry.get("url")
@@ -223,8 +251,9 @@ class YTDLPResolver(IResolver):
                     ),
                     year=self._extract_year(entry.get("release_year")),
                     upload_date=entry.get("upload_date"),
-                    track_number=entry.get("track_number") or i,
+                    track_number=None,
                     release_type=ReleaseType.VARIOUS,
+                    is_playlist=is_playlist,
                     thumbnail_url=(
                         self._pick_thumbnail(entry)
                         or playlist_thumbnail
@@ -283,7 +312,7 @@ class YTDLPResolver(IResolver):
             return None
 
     def _get_env(self) -> dict:
-        return ytdlp_cli.env(self.bin_dir, utf8=False)
+        return ytdlp_cli.env(self.bin_dir)
 
     def _node_available(self) -> bool:
         return ytdlp_cli.node_available(self.bin_dir)

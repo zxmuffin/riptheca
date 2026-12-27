@@ -60,3 +60,8 @@ def test_clean_none():
 
 def test_clean_plain_title():
     assert clean_music_title("Song Title") == "Song Title"
+
+
+def test_clean_title_that_is_only_a_suffix_keeps_original():
+    assert clean_music_title("(Official Video)") == "(Official Video)"
+    assert clean_music_title("(Official Video) (HD)") == "(Official Video) (HD)"

@@ -59,12 +59,18 @@ class DownloadJob(BaseModel):
     upload_date: str | None = None
     track_number: int | None = None
     release_type: ReleaseType | None = None
+    # True for a playlist listing (list= in the URL); channels and single
+    # videos stay False — selects video_date_prefix_playlist vs standalone.
+    is_playlist: bool = False
     thumbnail_url: str | None = None
     audio_format: AudioFormat | None = None
     video_quality: VideoQuality | None = None
     video_sort: str | None = None
     output_dir: str | None = None
     filename_template: str | None = None
+    # True for a parked source URL whose resolve failed: the record keeps
+    # the URL, mode and quality instead of a resolved track.
+    resolve_failed: bool = False
 
 
 class ReleaseGroup(BaseModel):

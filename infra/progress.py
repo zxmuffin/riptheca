@@ -61,6 +61,8 @@ _TITLE_CAP = 200
 _FOOTER_HEIGHT = 1
 _FOOTER_MIN_HEIGHT = 20
 _PAUSED_BADGE = "PAUSED"
+_SCAN_BADGE = "SCANNING"
+_HINT_TRUNCATION = "…"
 _PAUSED_TITLE = f"{APP_NAME} - Paused"
 _BLINK_INTERVAL = 0.5
 _FKEY_PREFIXES = {b"\x00", b"\xe0"}
@@ -69,11 +71,21 @@ _FKEY_SCANCODES = {
     0x3D: "f3",
     0x3E: "f4",
     0x3F: "f5",
+    0x40: "f6",
+    0x41: "f7",
     0x44: "f10",
 }
 _PROMPT_TOKENS = frozenset(
     {"enter", "esc", "ctrl-c"}
 )
+
+
+def _format_countdown(seconds: float) -> str:
+    """hh:mm:ss countdown for the cooldown badge."""
+    total = max(0, int(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
 class _InfoLine(NamedTuple):
@@ -88,6 +100,7 @@ class _Hotkey(NamedTuple):
     callback: Callable[[], None]
     priority: int
     alert: bool = False
+    dim: bool = False
 
 
 class NullReporter(IProgressReporter):
@@ -148,7 +161,9 @@ class RichReporter(IProgressReporter):
         self._task_outcome: dict[str, str] = {}
         self._task_finished_at: dict[str, float] = {}
         self._task_started_at: dict[str, float] = {}
-        self._scopes = ScopeRegistry(clock=self._clock)
+        self._scopes = ScopeRegistry(
+            clock=self._clock, row_budget=_TASKS_VISIBLE
+        )
         maxlen = self._max_lines()
         self._info_lines: deque[_InfoLine] = deque(maxlen=maxlen)
         if initial_info:
@@ -186,6 +201,8 @@ class RichReporter(IProgressReporter):
         self._listener_thread: threading.Thread | None = None
         self._listener_active = False
         self._paused = False
+        self._scanning = False
+        self._pause_deadline: float | None = None
         self._footer_status = ""
         self._blink_on = True
         self._blink_last = 0.0
@@ -295,40 +312,70 @@ class RichReporter(IProgressReporter):
             self._refresh_footer()
 
     def _footer_hints_text(self) -> Text:
-        entries = [
+        entries: list[_Hotkey | None] = [
             entry for entry in self._hotkeys.values() if entry.hint
         ]
         width = max(10, (self._console.width or 80) - 4)
         while entries and len(self._plain_hints(entries)) > width:
-            entries.pop(
-                max(
-                    range(len(entries)),
-                    key=lambda index: entries[index].priority,
-                )
+            candidates = [
+                index
+                for index, entry in enumerate(entries)
+                if entry is not None
+            ]
+            if not candidates:
+                break
+            drop = max(
+                candidates,
+                key=lambda index: entries[index].priority,
             )
+            entries[drop] = None
+        if not any(entry is not None for entry in entries):
+            return Text(no_wrap=True)
         text = Text(no_wrap=True)
-        for index, entry in enumerate(entries):
-            if index:
+        first = True
+        gap_open = False
+        for entry in entries:
+            if entry is None:
+                if gap_open:
+                    continue
+                if not first:
+                    text.append("   ", style=theme.FOOTER_TEXT_STYLE)
+                text.append(
+                    _HINT_TRUNCATION,
+                    style=theme.FOOTER_TEXT_STYLE_DIM,
+                )
+                first = False
+                gap_open = True
+                continue
+            if not first:
                 text.append("   ", style=theme.FOOTER_TEXT_STYLE)
+            first = False
+            gap_open = False
             token, _, label = entry.hint.partition(" ")
-            key_style = (
-                theme.FOOTER_KEY_STYLE_ALERT
-                if entry.alert
-                else theme.FOOTER_KEY_STYLE
-            )
-            text_style = (
-                theme.FOOTER_TEXT_STYLE_ALERT
-                if entry.alert
-                else theme.FOOTER_TEXT_STYLE
-            )
+            if entry.alert:
+                key_style = theme.FOOTER_KEY_STYLE_ALERT
+                text_style = theme.FOOTER_TEXT_STYLE_ALERT
+            elif entry.dim:
+                key_style = theme.FOOTER_KEY_STYLE_DIM
+                text_style = theme.FOOTER_TEXT_STYLE_DIM
+            else:
+                key_style = theme.FOOTER_KEY_STYLE
+                text_style = theme.FOOTER_TEXT_STYLE
             text.append(token, style=key_style)
             if label:
                 text.append(f" {label}", style=text_style)
         return text
 
     @staticmethod
-    def _plain_hints(entries: Sequence[_Hotkey]) -> str:
-        return "   ".join(entry.hint for entry in entries)
+    def _plain_hints(entries: Sequence[_Hotkey | None]) -> str:
+        parts: list[str] = []
+        for entry in entries:
+            if entry is None:
+                if not parts or parts[-1] != _HINT_TRUNCATION:
+                    parts.append(_HINT_TRUNCATION)
+                continue
+            parts.append(entry.hint)
+        return "   ".join(parts)
 
     def _footer_renderable(self) -> Table:
         # Background must sit on the columns: Table.style never reaches
@@ -339,10 +386,11 @@ class RichReporter(IProgressReporter):
             justify="right", style=theme.FOOTER_BG_STYLE
         )
         badge_style = theme.FOOTER_ALERT_STYLE
-        if self._paused and not self._blink_on:
+        if self._badge_text() and not self._blink_on:
             badge_style = theme.FOOTER_TEXT_STYLE_ALERT
-        badge = Text(self._footer_status, style=badge_style)
-        if self._footer_status:
+        display = self._badge_display()
+        badge = Text(display, style=badge_style)
+        if display:
             # Text trims trailing spaces, so the reverse-mode air must be
             # painted by Padding: plain ASCII spaces, no glyphs involved.
             badge = Padding(badge, (0, 1), style=badge_style)
@@ -390,10 +438,8 @@ class RichReporter(IProgressReporter):
                     self._task_states[task_id] = "waiting"
                     self._progress.update(prog_id, paused=False)
             self._scopes.set_paused(self._progress, self._paused)
-            self._footer_status = _PAUSED_BADGE if paused else ""
-            self._progress_panel.border_style = (
-                theme.BORDER_STYLE_ALERT if paused else theme.BORDER_STYLE
-            )
+            self._footer_status = self._badge_text()
+            self._apply_border_style()
             self._blink_on = True
             self._blink_last = time.monotonic()
             if paused:
@@ -405,7 +451,12 @@ class RichReporter(IProgressReporter):
             self._refresh_footer()
 
     def set_hotkey_hint(
-        self, key: str, hint: str, *, alert: bool = False
+        self,
+        key: str,
+        hint: str,
+        *,
+        alert: bool = False,
+        dim: bool = False,
     ) -> None:
         """Replace a registered hint, e.g. Pause -> Resume."""
         with self._lock:
@@ -413,19 +464,85 @@ class RichReporter(IProgressReporter):
             if entry is None:
                 return
             self._hotkeys[key.lower()] = entry._replace(
-                hint=hint, alert=alert
+                hint=hint, alert=alert, dim=dim
             )
             self._refresh_footer()
 
     def set_footer_status(self, text: str) -> None:
-        """Footer carries only the PAUSED badge; other statuses are ignored.
+        """Footer carries only the PAUSED / SCANNING badges; others ignored.
 
         Draining and other lifecycle notices belong to the Info panel.
         """
-        if text not in ("", _PAUSED_BADGE):
+        if text not in ("", _PAUSED_BADGE, _SCAN_BADGE):
             return
         with self._lock:
             self._footer_status = text
+            self._refresh_footer()
+
+    def _badge_text(self) -> str:
+        """Base badge name: SCANNING, PAUSED or empty."""
+        if self._scanning:
+            return _SCAN_BADGE
+        if self._paused or self._pause_deadline is not None:
+            return _PAUSED_BADGE
+        return ""
+
+    def _pause_remaining(self) -> float | None:
+        """Seconds left on the cooldown pause; None when untimed."""
+        if self._pause_deadline is None:
+            return None
+        return max(0.0, self._pause_deadline - time.monotonic())
+
+    def _badge_display(self) -> str:
+        """Badge cell: SCANNING, PAUSED or a bare hh:mm:ss countdown."""
+        if self._scanning:
+            return _SCAN_BADGE
+        if self._paused:
+            return _PAUSED_BADGE
+        remaining = self._pause_remaining()
+        if remaining is not None and remaining > 0:
+            return _format_countdown(remaining)
+        return ""
+
+    def _apply_border_style(self) -> None:
+        """Warning border while scanning, paused or cooling down."""
+        alert = (
+            self._paused
+            or self._scanning
+            or self._pause_deadline is not None
+        )
+        self._progress_panel.border_style = (
+            theme.BORDER_STYLE_ALERT if alert else theme.BORDER_STYLE
+        )
+
+    def set_pause_deadline(self, deadline: float | None) -> None:
+        """Show an hh:mm:ss countdown until an epoch cooldown deadline.
+
+        ``None`` or a past deadline clears the timed pause. A user
+        pause keeps priority in the badge and SCANNING always wins.
+        """
+        with self._lock:
+            remaining = 0.0
+            if deadline is not None:
+                remaining = max(0.0, float(deadline) - time.time())
+            self._pause_deadline = (
+                time.monotonic() + remaining if remaining > 0 else None
+            )
+            self._footer_status = self._badge_text()
+            self._apply_border_style()
+            self._blink_on = True
+            self._blink_last = time.monotonic()
+            self._refresh_footer()
+            self._update_progress_title()
+
+    def set_scanning(self, active: bool) -> None:
+        """Show the SCANNING badge and alert border; wins over PAUSED."""
+        with self._lock:
+            self._scanning = bool(active)
+            self._footer_status = self._badge_text()
+            self._apply_border_style()
+            self._blink_on = True
+            self._blink_last = time.monotonic()
             self._refresh_footer()
 
     def start_listener(self) -> None:
@@ -505,7 +622,7 @@ class RichReporter(IProgressReporter):
         except Exception as exc:  # noqa: BLE001 - keep loop alive
             self.log(
                 "warning",
-                f"Hotkey {entry.key.upper()} failed: {exc}",
+                f"{entry.key.upper()} didn't work: {exc}",
             )
 
     def wait_for_yn(
@@ -658,6 +775,8 @@ class RichReporter(IProgressReporter):
             border_style=(
                 theme.BORDER_STYLE_ALERT
                 if self._paused
+                or self._scanning
+                or self._pause_deadline is not None
                 else theme.BORDER_STYLE
             ),
             padding=(0, 1),
@@ -698,29 +817,8 @@ class RichReporter(IProgressReporter):
 
     def _update_progress_title(self) -> None:
         self._progress_panel.title = self._progress_title()
-        hidden_count, hidden_items, hidden_failed = (
-            self._scopes.hidden_summary()
-        )
-        rows = (
-            _TASKS_VISIBLE
-            - len(self._tasks)
-            - self._scopes.visible_rows()
-        )
-        lines = [""] * max(0, rows)
-        if hidden_count and lines:
-            task_word = (
-                "task" if hidden_count == 1 else "tasks"
-            )
-            item_word = (
-                "item" if hidden_items == 1 else "items"
-            )
-            lines[0] = (
-                f"… +{hidden_count} {task_word} · "
-                f"{hidden_items} {item_word} · "
-                f"{hidden_failed} failed"
-            )
-        self._placeholder_text.plain = "\n".join(lines)
-        self._placeholder_text.style = theme.TEXT_DIM_STYLE
+        self._trim_tasks(self._max_tasks())
+        self._placeholder_text.plain = ""
         if self._started:
             self._layout["progress"].update(self._progress_panel)
 
@@ -747,7 +845,7 @@ class RichReporter(IProgressReporter):
     def _trim_tasks(self, limit: int) -> None:
         """Evict finished rows, done before cancelled, then failed."""
         file_limit = max(
-            0, limit - self._scopes.visible_rows()
+            0, limit - self._scopes.occupied_rows()
         )
         while len(self._tasks) > file_limit:
             order = self._eviction_order()
@@ -868,10 +966,19 @@ class RichReporter(IProgressReporter):
             stop_event.wait(0.25)
 
     def _tick_pause_blink(self) -> None:
-        """Toggle the paused badge between reverse and plain."""
-        if not self._paused:
+        """Blink the badge and tick the cooldown countdown."""
+        timed = self._pause_deadline is not None
+        if not (self._paused or self._scanning or timed):
             return
         now = time.monotonic()
+        if self._pause_deadline is not None and now >= self._pause_deadline:
+            with self._lock:
+                self._pause_deadline = None
+                self._footer_status = self._badge_text()
+                self._apply_border_style()
+                if self._started:
+                    self._refresh_footer()
+            return
         if now - self._blink_last < _BLINK_INTERVAL:
             return
         self._blink_last = now
@@ -1026,6 +1133,18 @@ class RichReporter(IProgressReporter):
             )
             self._update_progress_title()
 
+    def retire_finished(self) -> None:
+        """Drop finished scope headers and file rows."""
+        with self._lock:
+            self._scopes.retire_finished(self._progress)
+            for task_id in [
+                tid
+                for tid, state in self._task_states.items()
+                if state == "finished"
+            ]:
+                self._drop_task(task_id)
+            self._update_progress_title()
+
     def log(
         self,
         level: str,
@@ -1115,7 +1234,8 @@ class RichReporter(IProgressReporter):
         message = Text()
         message.append(f"{label} > ", style=theme.PROMPT_ACK_LABEL_STYLE)
         message.append(answer, style=style)
-        receipt = _InfoLine("", "", message)
+        timestamp = time.strftime("%H:%M")
+        receipt = _InfoLine("", f"{timestamp} ", message)
         with self._lock:
             for index, info in enumerate(self._info_lines):
                 if info is prompt_line:

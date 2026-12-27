@@ -30,7 +30,15 @@ from core.models import (
     ReleaseType,
     VideoQuality,
 )
+from core.naming import (
+    DATE_PREFIX_PLACEHOLDER,
+    match_key,
+    strip_name_prefix,
+    titles_differ,
+)
+from infra import integrity
 from infra.config import (
+    DEFAULTS,
     HARD_MAX_CONCURRENT_DOWNLOADS,
     read_float,
     read_int,
@@ -38,6 +46,7 @@ from infra.config import (
 from infra.runtime import app_dir
 from server.retry_queue import RetryQueue, _retry_key
 from server.routes import register_routes, _is_allowed_origin
+from server.scan_controller import ScanController
 from server.session_state import SessionStore
 from server.task_registry import TaskRegistry
 from server.task_runner import ReleaseTaskRunner, _NON_RETRYABLE
@@ -47,7 +56,8 @@ _console_log = logging.getLogger("riptheca.console")
 log.setLevel(logging.ERROR)
 
 _CATEGORY_LABELS = {
-    FailureCategory.BOT: "requires cookies",
+    FailureCategory.BOT: "cookies required",
+    FailureCategory.BROKEN_FILE: "broken file",
     FailureCategory.HTTP_403: "HTTP 403",
     FailureCategory.HTTP_429: "HTTP 429",
     FailureCategory.RATE_LIMIT: "rate limit",
@@ -55,11 +65,47 @@ _CATEGORY_LABELS = {
     FailureCategory.FORMAT_UNAVAILABLE: "format not available",
     FailureCategory.CONVERSION: "conversion failed",
     FailureCategory.POSTPROCESS: "postprocess failed",
-    FailureCategory.JS_RUNTIME: "JS runtime failed",
+    FailureCategory.JS_RUNTIME: "JS challenge failed",
+    FailureCategory.RESOLVE: "resolve failed",
+    FailureCategory.GEO_BLOCKED: "geo-blocked",
+    FailureCategory.NETWORK: "network error",
+}
+
+# Clause form of the same taxonomy: the failure line reads
+# "Couldn't download <title>: <reason>", so one sentence replaces
+# the former "[category] label" pair (the token repeated the label).
+_CATEGORY_REASONS = {
+    FailureCategory.BOT: "YouTube wants cookies",
+    FailureCategory.BROKEN_FILE: "the file came out broken",
+    FailureCategory.HTTP_403: "the server returned HTTP 403",
+    FailureCategory.HTTP_429: "the server returned HTTP 429",
+    FailureCategory.RATE_LIMIT: "YouTube rate-limited us",
+    FailureCategory.TIMEOUT: "the download timed out",
+    FailureCategory.FORMAT_UNAVAILABLE: (
+        "no matching format is available"
+    ),
+    FailureCategory.CONVERSION: "audio conversion failed",
+    FailureCategory.POSTPROCESS: "writing the tags failed",
+    FailureCategory.JS_RUNTIME: "the YouTube JS challenge failed",
+    FailureCategory.RESOLVE: "the link couldn't be resolved",
+    FailureCategory.GEO_BLOCKED: (
+        "the video is blocked in your country"
+    ),
+    FailureCategory.NETWORK: "the connection dropped",
 }
 
 # Debounce window for retry_candidates.json writes (P3).
 _PERSIST_FLUSH_SECONDS = 3.0
+
+# Service-state tuning (ADR 0013): internal, not user-configurable.
+# ADR 0017 returned the release window to config as
+# release_group_window; the resolve lane and the task TTL stay here.
+TASK_TTL_MINUTES = 60
+_RESOLVE_POOL_SIZE = 2
+
+# Sorter's no_overwrite suffixes (_1.._999 and the 8-hex overflow) are not
+# title decorations and must never match as a same-tail candidate.
+_OVERWRITE_TAIL_RE = re.compile(r"_(?:\d+|[0-9a-f]{8})$")
 
 
 class RipthecaServer:
@@ -73,6 +119,7 @@ class RipthecaServer:
         config: IConfig,
         progress: IProgressReporter,
         post_processor: IPostProcessor,
+        integrity_index_path: str | Path | None = None,
     ) -> None:
         self.resolver = resolver
         self.downloader = downloader
@@ -80,13 +127,23 @@ class RipthecaServer:
         self.config = config
         self.progress = progress
         self.post_processor = post_processor
+        self._index = (
+            integrity.IntegrityIndex(Path(integrity_index_path))
+            if integrity_index_path
+            else integrity.IntegrityIndex()
+        )
+        pruned = self._index.prune_missing(
+            Path(self._download_base())
+        )
+        if pruned:
+            self._index.flush()
 
-        ttl = read_int(self.config, "task_ttl_minutes", 60, minimum=0)
         # Created before TaskRegistry: the stale-failure callback reads it.
         self._shutdown_event = threading.Event()
         self._draining = False
         self.tasks = TaskRegistry(
-            ttl_minutes=ttl, on_task_failed=self._on_stale_task_failed
+            ttl_minutes=TASK_TTL_MINUTES,
+            on_task_failed=self._on_stale_task_failed,
         )
         self._executor = ThreadPoolExecutor(
             max_workers=HARD_MAX_CONCURRENT_DOWNLOADS,
@@ -145,18 +202,22 @@ class RipthecaServer:
             )
         )
         self._runner = ReleaseTaskRunner(self)
+        self.scan = ScanController(self)
         self.app = Flask(__name__)
         register_routes(self.app, self)
 
     # ----------------------------------------------------------- helpers
     def _pool_size(self) -> int:
-        return read_int(self.config, "max_concurrent_downloads", 4, minimum=1)
+        return read_int(
+            self.config,
+            "max_concurrent_downloads",
+            int(DEFAULTS["max_concurrent_downloads"]),
+            minimum=1,
+        )
 
     def _resolve_pool_size(self) -> int:
-        return read_int(
-            self.config, "max_concurrent_resolves", 2,
-            minimum=1, maximum=8,
-        )
+        """Resolve lane width (ADR 0013: internal constant)."""
+        return _RESOLVE_POOL_SIZE
 
     def _album_sleep_seconds(self) -> float:
         return read_float(self.config, "album_sleep_interval", 3.0, minimum=0.0)
@@ -164,14 +225,20 @@ class RipthecaServer:
     def _group_window(self) -> int:
         """Releases submitted per gate pass (1 = old barrier)."""
         return read_int(
-            self.config, "group_window", 2, minimum=1, maximum=4
+            self.config,
+            "release_group_window",
+            int(DEFAULTS["release_group_window"]),
+            minimum=1,
+            maximum=8,
         )
 
     def _retry_failed_attempts(self) -> int:
-        if not self.config.get("retry_failed_pass", True):
-            return 0
         return read_int(
-            self.config, "retry_failed_attempts", 1, minimum=0, maximum=3
+            self.config,
+            "batch_retry_passes",
+            int(DEFAULTS["batch_retry_passes"]),
+            minimum=0,
+            maximum=3,
         )
 
     def _is_stopped(self) -> bool:
@@ -184,14 +251,29 @@ class RipthecaServer:
         IProgressReporter contract, so it is duck-typed; a user
         pause keeps the ``F3 Resume`` hint.
         """
-        setter = getattr(self.progress, "set_hotkey_hint", None)
-        if not callable(setter):
-            return
+        deadline = getattr(self.progress, "set_pause_deadline", None)
         paused = getattr(self.downloader, "is_paused", None)
-        if callable(paused) and paused():
-            return
+        user_paused = bool(callable(paused) and paused())
         blocked = getattr(self.downloader, "is_rate_limited", None)
-        if callable(blocked) and blocked():
+        is_blocked = bool(callable(blocked) and blocked())
+        if callable(deadline):
+            until = None
+            if is_blocked and not user_paused:
+                accessor = getattr(
+                    self.downloader, "rate_limit_until", None
+                )
+                if callable(accessor):
+                    value = accessor()
+                    if (
+                        isinstance(value, (int, float))
+                        and value > time.time()
+                    ):
+                        until = float(value)
+            deadline(until)
+        setter = getattr(self.progress, "set_hotkey_hint", None)
+        if not callable(setter) or user_paused:
+            return
+        if is_blocked:
             setter("f3", "F3 Try now", alert=True)
         else:
             setter("f3", "F3 Pause")
@@ -239,6 +321,7 @@ class RipthecaServer:
                         "url": job.url,
                         "title": job.title,
                         "track_number": job.track_number,
+                        "is_playlist": bool(job.is_playlist),
                         "upload_date": job.upload_date,
                         "artist": job.artist,
                         "album": job.album,
@@ -318,6 +401,16 @@ class RipthecaServer:
             first = cut.rstrip(" ,;:") + "…"
         return first
 
+    @staticmethod
+    def _failure_line(
+        title: str, category: FailureCategory, error: str
+    ) -> str:
+        """One human line per failed item: title plus a plain reason."""
+        reason = _CATEGORY_REASONS.get(category)
+        if reason is None:
+            reason = RipthecaServer._short_error(category, error)
+        return f"Couldn't download {title}: {reason}"
+
     # ------------------------------------------------- prompt state
     def _has_active_prompt(self) -> bool:
         """True while a blocking user prompt is open."""
@@ -333,11 +426,49 @@ class RipthecaServer:
         """
         with self._prompt_lock:
             self._prompt_kind = kind
+        self._sync_scan_hint()
 
     def _exit_prompt(self) -> None:
         """Clear the active prompt marker; safe no-op when idle."""
         with self._prompt_lock:
             self._prompt_kind = None
+        self._sync_scan_hint()
+
+    def _scan_allowed(self) -> bool:
+        """True when a manual integrity scan may start."""
+        if self._shutdown_event.is_set() or self._draining:
+            return False
+        if self._has_active_prompt() or self.scan.is_scanning():
+            return False
+        return self.tasks.active_count() == 0
+
+    def is_scanning(self) -> bool:
+        """True while a manual integrity scan is running."""
+        return self.scan.is_scanning()
+
+    def toggle_scan(self, kind: str) -> bool:
+        """F6/F7 callback: abort the running scan or start a new one."""
+        if self.scan.toggle(kind):
+            return True
+        if not self.scan.is_scanning():
+            self.progress.log(
+                "warning",
+                "Can't run the integrity scan while a download "
+                "or a prompt is in progress",
+            )
+        return False
+
+    def _sync_scan_hint(self) -> None:
+        """Mirror scan availability into the F6/F7 footer hint."""
+        setter = getattr(self.progress, "set_hotkey_hint", None)
+        if not callable(setter):
+            return
+        if self.scan.is_scanning():
+            setter("f6", "F6/F7 Abort scan", alert=True)
+        elif self._scan_allowed():
+            setter("f6", "F6/F7 Audio/Video Scan")
+        else:
+            setter("f6", "F6/F7 Audio/Video Scan", dim=True)
 
     def _on_stale_task_failed(self, task_id: str) -> None:
         """TaskRegistry callback: a stalled task was marked FAILED."""
@@ -362,7 +493,7 @@ class RipthecaServer:
             self.progress.log(
                 "warning",
                 f"{self._pluralize(len(snapshot), 'failed item', 'failed items')}"
-                " kept in retry_candidates.json: YouTube rate limit",
+                " saved for retry — YouTube rate limit",
             )
             self._log_final_batch_complete(failed_total)
             return
@@ -407,7 +538,7 @@ class RipthecaServer:
     def _warn_if_pending_failures(
         self, active_count: int | None = None
     ) -> None:
-        """B-22: warn while failures are queued but tasks running.
+        """Warn while failures are queued but tasks are still running.
 
         failed_count is read from the in-memory counter (authoritative
         during runtime; disk writes are debounced); active_count
@@ -428,9 +559,9 @@ class RipthecaServer:
             self._last_warned_epoch = self._failure_epoch
             msg = (
                 f"{self._pluralize(failed_count, 'failed item', 'failed items')}"
-                f" queued — waiting for "
+                f" waiting for retry — "
                 f"{self._pluralize(active_count, 'task', 'tasks')}"
-                f" to finish"
+                f" still running"
             )
             self.progress.log("warning", msg)
 
@@ -448,7 +579,9 @@ class RipthecaServer:
         try:
             if not self._shutdown_event.is_set():
                 for job, _ in snapshot:
-                    if job.mode == DownloadMode.AUDIO:
+                    if job.resolve_failed:
+                        label = job.url
+                    elif job.mode == DownloadMode.AUDIO:
                         label = f"{job.artist} - {job.title}"
                     else:
                         label = job.title
@@ -473,6 +606,9 @@ class RipthecaServer:
             "milestone",
             f"Retrying {self._pluralize(len(snapshot), 'item', 'items')}",
         )
+        # A retry replaces the previous attempt on screen: finished
+        # scope headers and file rows must not linger next to it.
+        self.progress.retire_finished()
         # Reset flag + submit atomically so a concurrent
         # _maybe_notify_all_done cannot re-prompt on the same
         # snapshot before the retry-batch is queued.
@@ -482,6 +618,10 @@ class RipthecaServer:
 
     def _log_final_batch_complete(self, failed_total: int) -> None:
         """Announce batch completion, mentioning outstanding failures."""
+        self.post_processor.cleanup_cache()
+        # The batch is settled: 100% scope headers and finished file
+        # rows leave the panel with the completion line.
+        self.progress.retire_finished()
         message = "All downloads complete"
         if failed_total > 0:
             message = (
@@ -603,6 +743,18 @@ class RipthecaServer:
             if should_submit:
                 self._submitted.add(task.id)
 
+        if should_submit:
+            self._session.register_task(
+                self._queued_session_task(
+                    task.id,
+                    url,
+                    mode,
+                    quality,
+                    video_sort,
+                    context_artist,
+                )
+            )
+
         if should_submit and self._resolve_executor is not None:
             self._resolve_executor.submit(
                 self._resolve_then_run,
@@ -613,7 +765,173 @@ class RipthecaServer:
                 video_sort,
                 context_artist,
             )
+        self._sync_scan_hint()
         return task
+
+    def _adopt_existing(
+        self, groups: list[ReleaseGroup],
+    ) -> tuple[list[ReleaseGroup], int]:
+        """Drop jobs already on disk; rename same-tail siblings in place."""
+        present = 0
+        kept: list[ReleaseGroup] = []
+        claimed: set[Path] = set()
+        for group in groups:
+            jobs = []
+            for job in group.jobs:
+                if self._adopt_job(job, claimed):
+                    present += 1
+                else:
+                    jobs.append(job)
+            group.jobs = jobs
+            if jobs:
+                kept.append(group)
+        return kept, present
+
+    def _adopt_job(self, job: DownloadJob, claimed: set[Path]) -> bool:
+        """True when the job file is complete; adopt a same-tail sibling."""
+        out_dir = job.output_dir
+        name = job.filename_template
+        if not out_dir or not name:
+            return False
+        folder = Path(out_dir)
+        target = folder / name
+        if target.exists():
+            if self._is_complete_file(target):
+                claimed.add(target)
+                return True
+            return False
+        match = self._find_same_tail(folder, name, claimed)
+        if match is None or target in claimed:
+            return False
+        wanted = Path(name)
+        same_tail = (
+            match_key(strip_name_prefix(match.stem))
+            == match_key(strip_name_prefix(wanted.stem))
+        )
+        if wanted.stem.startswith(DATE_PREFIX_PLACEHOLDER) or not same_tail:
+            claimed.add(match)
+            return True
+        try:
+            match.rename(target)
+        except OSError as exc:
+            _console_log.warning(
+                "adopt rename failed for %s: %s", match, exc
+            )
+            return False
+        self._move_index_entry(match, target)
+        claimed.add(target)
+        claimed.add(match)
+        return True
+
+    def _is_complete_file(self, path: Path) -> bool:
+        """True for a non-empty file matching its integrity-index size."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        if not path.is_file() or stat.st_size == 0:
+            return False
+        relative = integrity.relative_key(
+            Path(self._download_base()), path
+        )
+        record = self._index.get(relative)
+        if not isinstance(record, dict):
+            return True
+        size = record.get("size")
+        try:
+            return size is None or int(size) == stat.st_size
+        except (TypeError, ValueError):
+            return True
+
+    def _find_same_tail(
+        self, folder: Path, name: str, claimed: set[Path],
+    ) -> Path | None:
+        """Return an unclaimed complete file matching *name* without a prefix."""
+        wanted = Path(name)
+        tail = match_key(strip_name_prefix(wanted.stem))
+        if not tail:
+            return None
+        suffix = wanted.suffix.lower()
+        try:
+            candidates = sorted(folder.iterdir())
+        except OSError:
+            return None
+        exact: list[Path] = []
+        loose: list[Path] = []
+        for entry in candidates:
+            if entry in claimed:
+                continue
+            if entry.suffix.lower() != suffix:
+                continue
+            if not self._is_complete_file(entry):
+                continue
+            candidate_tail = match_key(
+                strip_name_prefix(entry.stem)
+            )
+            if candidate_tail == tail:
+                exact.append(entry)
+            elif (
+                candidate_tail
+                and tail in candidate_tail
+                and not titles_differ(tail, candidate_tail)
+                and not _OVERWRITE_TAIL_RE.search(tail)
+                and not _OVERWRITE_TAIL_RE.search(candidate_tail)
+            ):
+                loose.append(entry)
+        for bucket in (exact, loose):
+            if len(bucket) == 1:
+                return bucket[0]
+            if len(bucket) > 1:
+                break
+        if len(exact) > 1 or (not exact and len(loose) > 1):
+            _console_log.warning(
+                "adopt ambiguous tail for %s: %s",
+                name,
+                ", ".join(
+                    entry.name
+                    for entry in sorted(exact or loose)
+                ),
+            )
+        return None
+
+    def _move_index_entry(self, old: Path, new: Path) -> None:
+        """Move the duration reference from *old* to *new* and persist it."""
+        base = Path(self._download_base())
+        old_rel = integrity.relative_key(base, old)
+        new_rel = integrity.relative_key(base, new)
+        if self._index.rename(old_rel, new_rel):
+            self._index.flush()
+
+    def _adopt_retry_jobs(self, jobs) -> list:
+        """Drop retry jobs already on disk and prune them from the queue."""
+        if not jobs:
+            return []
+        group = ReleaseGroup(
+            type=ReleaseType.VARIOUS,
+            title="retry",
+            artist="retry",
+            jobs=list(jobs),
+        )
+        kept_groups, present = self._adopt_existing([group])
+        if not present:
+            return list(jobs)
+        kept_ids = {
+            id(job)
+            for kept_group in kept_groups
+            for job in kept_group.jobs
+        }
+        for job in jobs:
+            if id(job) not in kept_ids:
+                self._decrement_failed_counter(
+                    self._remove_retry_candidate(job)
+                )
+        self.progress.log(
+            "warning",
+            f"Skipped {self._pluralize(present, 'item', 'items')} — "
+            "already on disk from a failed attempt, please check "
+            "manually",
+        )
+        return [job for job in jobs if id(job) in kept_ids]
 
     def _resolve_then_run(
         self, task_id, url, mode, quality, video_sort, context_artist=None,
@@ -633,19 +951,33 @@ class RipthecaServer:
                 context_artist=context_artist,
             )
         except Exception as exc:  # noqa: BLE001
-            self.progress.log("error", f"Failed to process {url}: {exc}")
+            self.progress.log("error", f"Couldn't process {url}: {exc}")
             self.tasks.mark_failed(task_id, str(exc))
+            self._session.remove_task(task_id)
+            placeholder = self._resolve_placeholder_job(
+                url, mode, quality, video_sort, context_artist,
+            )
+            self._record_failure(
+                placeholder, str(exc), FailureCategory.RESOLVE,
+            )
             self._forget_submitted(task_id)
+            self._maybe_notify_all_done()
             return
         groups = groups or []
+        removed = self._remove_retry_candidate(
+            self._resolve_placeholder_job(
+                url, mode, quality, video_sort, context_artist,
+            )
+        )
+        self._decrement_failed_counter(removed)
         total = sum(len(group.jobs) for group in groups)
-        planned_counted = total > 0
-        if planned_counted:
-            self._stats_planned(total)
         if self._draining or self._shutdown_event.is_set():
             self.tasks.mark_failed(task_id, "Safe quit before start")
             self._forget_submitted(task_id)
             return
+        planned_counted = total > 0
+        if planned_counted:
+            self._stats_planned(total)
         if total > 0:
             for group in groups:
                 resolved = [
@@ -657,6 +989,24 @@ class RipthecaServer:
                     for item in resolved
                 ):
                     group.jobs = resolved
+            groups, present = self._adopt_existing(groups)
+            remaining = sum(len(group.jobs) for group in groups)
+            if present:
+                self._stats_planned(-present)
+                if not remaining:
+                    self.progress.log(
+                        "milestone",
+                        f"Already on disk: "
+                        f"{self._pluralize(present, 'item', 'items')}",
+                    )
+                    self.tasks.mark_completed(task_id)
+                    self._session.remove_task(task_id)
+                    self._forget_submitted(task_id)
+                    return
+                self.progress.log(
+                    "milestone",
+                    f"{present} already on disk, {remaining} new",
+                )
             self._session.register_task(
                 self._session_task_plan(
                     task_id,
@@ -668,6 +1018,8 @@ class RipthecaServer:
                     groups,
                 )
             )
+        elif total == 0:
+            self._session.remove_task(task_id)
         if self._executor is None:
             self._forget_submitted(task_id)
             return
@@ -702,29 +1054,86 @@ class RipthecaServer:
 
     @staticmethod
     def _pending_to_failures(pending_list) -> List[Tuple[DownloadJob, str]]:
-        """Convert queued start parameters into (DownloadJob, error) pairs."""
-        failures = []
-        for url, mode, quality, video_sort, context_artist in pending_list:
-            job = DownloadJob(
-                url=url,
-                mode=mode,
-                title=url,
-                artist=context_artist or "Unknown Artist",
-                context_artist=context_artist,
-                video_sort=video_sort,
+        """Convert queued start parameters into (DownloadJob, error) pairs.
+
+        A pending request never reached the resolve lane, so it is parked
+        as a resolve placeholder: the startup retry re-resolves the URL
+        instead of downloading it as if it were a track.
+        """
+        return [
+            (
+                RipthecaServer._resolve_placeholder_job(
+                    url, mode, quality, video_sort, context_artist,
+                ),
+                "server shutdown before start",
             )
-            if mode == DownloadMode.AUDIO:
-                try:
-                    job.audio_format = AudioFormat(str(quality))
-                except ValueError:
-                    job.audio_format = None
-            else:
-                try:
-                    job.video_quality = VideoQuality(str(quality))
-                except ValueError:
-                    job.video_quality = None
-            failures.append((job, "server shutdown before start"))
-        return failures
+            for url, mode, quality, video_sort, context_artist
+            in pending_list
+        ]
+
+    @staticmethod
+    def _resolve_placeholder_job(
+        url, mode, quality, video_sort, context_artist,
+    ) -> DownloadJob:
+        """DownloadJob standing in for a source URL that failed to resolve.
+
+        The queue stores DownloadJob dumps, so a failed resolve is parked
+        as a job with ``resolve_failed=True``: url, mode, quality and the
+        artist context are enough for the retry key and for re-entering
+        the resolve lane; title/artist are prompt placeholders.
+        """
+        job = DownloadJob(
+            url=url,
+            mode=mode,
+            title=url,
+            artist=context_artist or "Unknown Artist",
+            context_artist=context_artist,
+            video_sort=video_sort,
+            resolve_failed=True,
+        )
+        if mode == DownloadMode.AUDIO:
+            try:
+                job.audio_format = AudioFormat(str(quality))
+            except ValueError:
+                job.audio_format = None
+        else:
+            try:
+                job.video_quality = VideoQuality(str(quality))
+            except ValueError:
+                job.video_quality = None
+        return job
+
+    @staticmethod
+    def _job_quality(job) -> str:
+        """Quality string for one job (audio format or video quality)."""
+        if job.mode == DownloadMode.AUDIO:
+            return (
+                job.audio_format.value
+                if job.audio_format is not None
+                else "mp3"
+            )
+        return (
+            job.video_quality.value
+            if job.video_quality is not None
+            else "BESTp"
+        )
+
+    def _submit_resolve_retry(self, job) -> None:
+        """Re-enter the resolve lane for a parked source URL."""
+        if self._resolve_executor is None:
+            return
+        quality = self._job_quality(job)
+        task = self.tasks.create(job.url, job.mode.value, quality)
+        self._resolve_executor.submit(
+            self._resolve_then_run,
+            task.id,
+            job.url,
+            job.mode,
+            quality,
+            job.video_sort,
+            job.context_artist,
+        )
+        self._sync_scan_hint()
 
     # ----------------------------------------------------------- worker
     def _run_task(
@@ -741,10 +1150,11 @@ class RipthecaServer:
                 session_base=session_base,
             )
         except Exception as exc:  # noqa: BLE001
-            self.progress.log("error", f"Failed to process {url}: {exc}")
+            self.progress.log("error", f"Couldn't process {url}: {exc}")
             self.tasks.mark_failed(task_id, str(exc))
         finally:
             self._maybe_notify_all_done()
+            self._sync_scan_hint()
 
     # ---------------------------------------------------------- lifecycle
     def run(self, host: str = "127.0.0.1", port: int = 5000) -> None:
@@ -752,6 +1162,8 @@ class RipthecaServer:
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
+        self.scan.abort()
+        self._sync_scan_hint()
         self._persist_shutdown_state()
         try:
             self.downloader.stop()
@@ -778,6 +1190,7 @@ class RipthecaServer:
             return
         self._draining = True
         self.downloader.drain()
+        self._sync_scan_hint()
         thread = threading.Thread(
             target=self._drain_then_stop,
             args=(on_drained,),
@@ -814,19 +1227,32 @@ class RipthecaServer:
             self._persist_failures(failures)
         self._flush_failures_now()
 
-    def _pending_session_task(self, item, index: int) -> dict:
-        url, mode, quality, video_sort, context_artist = item
+    def _queued_session_task(
+        self, task_id, url, mode, quality, video_sort, context_artist,
+    ) -> dict:
+        """Session record for an accepted task that has no plan yet."""
         return {
-            "id": f"pending-{index}-{int(time.time())}",
+            "id": task_id,
             "source_url": url,
             "mode": mode.value,
             "quality": str(quality),
             "video_sort": video_sort,
             "context_artist": context_artist,
             "base": self._download_base(),
-            "state": "resolving",
+            "state": "queued",
             "releases": [],
         }
+
+    def _pending_session_task(self, item, index: int) -> dict:
+        url, mode, quality, video_sort, context_artist = item
+        return self._queued_session_task(
+            f"pending-{index}-{int(time.time())}",
+            url,
+            mode,
+            quality,
+            video_sort,
+            context_artist,
+        )
 
     # -------------------------------------------------- retry persistence
     def _persist_failures(self, failures, *, silent: bool = False) -> int:
@@ -841,9 +1267,9 @@ class RipthecaServer:
         if added < 0:
             self.progress.log(
                 "error",
-                "Could not write retry_candidates.json — "
+                "Couldn't save retry_candidates.json — "
                 f"{self._pluralize(len(failures), 'failed item', 'failed items')} "
-                "will not be retried after restart",
+                "won't be retried after a restart",
             )
             return 0
         if added > 0:
@@ -897,13 +1323,20 @@ class RipthecaServer:
         jobs = [job for job, _ in failures]
         if not jobs or self._shutdown_event.is_set():
             return
-        if self._executor is None:
+        resolve_jobs = [job for job in jobs if job.resolve_failed]
+        for job in resolve_jobs:
+            self._submit_resolve_retry(job)
+        jobs = [job for job in jobs if not job.resolve_failed]
+        if not jobs or self._executor is None:
+            return
+        jobs = self._adopt_retry_jobs(jobs)
+        if not jobs:
             return
         mode, quality = self._retry_quality(jobs)
         task = self.tasks.create("retry-batch", mode.value, quality)
         group = ReleaseGroup(
             type=ReleaseType.VARIOUS,
-            title="retry",
+            title="Retry",
             artist="retry",
             jobs=list(jobs),
         )
@@ -944,7 +1377,8 @@ class RipthecaServer:
             if accepted:
                 _console_log.info("User answered Y: resuming retry")
                 jobs = [record["job"] for record in records]
-                self._clear_retry_candidates()
+                # Keep retry_candidates.json: each successful job prunes its
+                # record in _handle_complete, and a shutdown keeps the queue.
             elif not self._shutdown_event.is_set():
                 _console_log.info(
                     "User answered N: retry candidates discarded"
@@ -962,11 +1396,23 @@ class RipthecaServer:
     def _session_file_exists(
         self, task: dict, item: dict,
     ) -> bool:
+        base = Path(task.get("base") or self._download_base())
         path = item.get("path")
-        if not path:
-            return False
-        base = task.get("base") or self._download_base()
-        return (Path(base) / path).is_file()
+        if path:
+            candidate = Path(path)
+            if not candidate.is_absolute():
+                candidate = base / path
+            if candidate.is_file():
+                return True
+        out_dir = item.get("output_dir")
+        name = item.get("filename_template")
+        if out_dir and name:
+            folder = Path(out_dir)
+            if not folder.is_absolute():
+                folder = base / out_dir
+            if (folder / name).is_file():
+                return True
+        return False
 
     def _pending_session_items(
         self, task: dict,
@@ -990,10 +1436,7 @@ class RipthecaServer:
                 state = item.get("state")
                 if state == "failed":
                     continue
-                if (
-                    state == "done"
-                    and self._session_file_exists(task, item)
-                ):
+                if self._session_file_exists(task, item):
                     continue
                 job = DownloadJob(
                     url=item["url"],
@@ -1009,6 +1452,7 @@ class RipthecaServer:
                     year=item.get("year"),
                     upload_date=item.get("upload_date"),
                     track_number=item.get("track_number"),
+                    is_playlist=bool(item.get("is_playlist", False)),
                     release_type=(
                         ReleaseType(item["release_type"])
                         if item.get("release_type")
@@ -1061,7 +1505,7 @@ class RipthecaServer:
         return [
             task
             for task in tasks
-            if task.get("state") == "resolving"
+            if task.get("state") == "queued"
             or self._pending_session_items(task)
         ]
 
@@ -1115,13 +1559,23 @@ class RipthecaServer:
         for old in tasks:
             mode = DownloadMode(old["mode"])
             quality = old["quality"]
-            if old.get("state") == "resolving":
+            if old.get("state") == "queued":
                 if self._resolve_executor is None:
                     continue
                 task = self.tasks.create(
                     old["source_url"],
                     mode.value,
                     quality,
+                )
+                self._session.register_task(
+                    self._queued_session_task(
+                        task.id,
+                        old["source_url"],
+                        mode,
+                        quality,
+                        old.get("video_sort"),
+                        old.get("context_artist"),
+                    )
                 )
                 self._resolve_executor.submit(
                     self._resolve_then_run,
@@ -1138,12 +1592,19 @@ class RipthecaServer:
             if base != self._download_base():
                 self.progress.log(
                     "warning",
-                    f"Resuming previous session in {base} "
-                    "(download_folder changed)",
+                    f"Resuming the previous session in {base} — "
+                    "the download folder has changed",
                 )
             groups = self._groups_from_plan(
                 old, mode, quality
             )
+            groups, present = self._adopt_existing(groups)
+            if present:
+                self.progress.log(
+                    "milestone",
+                    f"Already on disk: "
+                    f"{self._pluralize(present, 'item', 'items')}",
+                )
             total = sum(
                 len(group.jobs) for group in groups
             )
@@ -1208,7 +1669,14 @@ class RipthecaServer:
         """Submit saved jobs as a synthetic task through the pipeline."""
         if not jobs or self._shutdown_event.is_set():
             return
-        if self._executor is None:
+        resolve_jobs = [job for job in jobs if job.resolve_failed]
+        for job in resolve_jobs:
+            self._submit_resolve_retry(job)
+        jobs = [job for job in jobs if not job.resolve_failed]
+        if not jobs or self._executor is None:
+            return
+        jobs = self._adopt_retry_jobs(jobs)
+        if not jobs:
             return
         mode, quality = self._retry_quality(jobs)
         task = self.tasks.create("retry-session", mode.value, quality)

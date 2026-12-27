@@ -62,3 +62,22 @@ def test_date_prefix_is_preserved():
     result = fit_filename(folder, name)
     assert result.startswith("2021.10.05 - ")
     assert result.endswith(".opus")
+
+
+def test_impossible_budget_uses_track_hash_fallback():
+    result = fit_filename("C:\\" + "d" * 300, "13 - Song.opus")
+    assert result.startswith("track-")
+    assert result.endswith(".opus")
+    assert len(result) == len("track-") + 8 + len(".opus")
+
+
+def test_impossible_budget_without_extension_uses_hash_fallback():
+    result = fit_filename("C:\\" + "d" * 300, "13 - Song")
+    assert result.startswith("track-")
+    assert len(result) == len("track-") + 8
+
+
+def test_overwrite_reserve_covers_three_digit_suffix():
+    from core.naming import _OVERWRITE_RESERVE
+
+    assert _OVERWRITE_RESERVE == 4

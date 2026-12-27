@@ -17,4 +17,8 @@ class FailureCategory(str, Enum):
     CONVERSION = "conversion"
     POSTPROCESS = "postprocess"
     JS_RUNTIME = "js_runtime"
+    BROKEN_FILE = "broken_file"
+    NETWORK = "network"
+    GEO_BLOCKED = "geo_blocked"
     UNKNOWN = "unknown"
+    RESOLVE = "resolve"

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import unicodedata
 
 DATE_PLACEHOLDER = "0000.00.00"
 DATE_PREFIX_PLACEHOLDER = DATE_PLACEHOLDER + " - "
@@ -13,8 +15,11 @@ DATE_PREFIX_PLACEHOLDER = DATE_PLACEHOLDER + " - "
 # even though it exists on disk.
 MAX_PATH_CHARS = 259
 
-# Room kept free for an overwrite suffix such as "_1" ... "_99".
-_OVERWRITE_RESERVE = 3
+# Room kept free for an overwrite suffix such as "_1" ... "_999".
+_OVERWRITE_RESERVE = 4
+
+# Highest numeric no_overwrite suffix before switching to a hash tail.
+OVERWRITE_INDEX_MAX = 999
 
 # Leading track number or date prefix that must survive truncation.
 _KEPT_PREFIX_RE = re.compile(
@@ -44,6 +49,17 @@ def format_date(value: object) -> str:
 def date_prefix(value: object) -> str:
     """Return ``"<formatted_date> - "`` ready for a filename prefix."""
     return f"{format_date(value)} - "
+
+
+def strip_name_prefix(name: object) -> str:
+    """Drop a leading track-number or date prefix from a name or stem."""
+    return _KEPT_PREFIX_RE.sub("", str(name or ""), count=1)
+
+
+def match_key(name: object) -> str:
+    """Normalize a name or stem for case-insensitive same-tail matching."""
+    text = unicodedata.normalize("NFKC", str(name or ""))
+    return " ".join(text.casefold().split())
 
 
 # Leading article moved to the end of a name so that alphabetical
@@ -104,9 +120,8 @@ def fit_filename(
     if keep >= 1:
         head = prefix[:keep].rstrip(" .") or prefix[:keep]
         return f"{head}{suffix}"
-    if suffix:
-        return suffix
-    return stem[: max(budget, 1)]
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return f"track-{digest}{suffix}"
 
 
 def titles_differ(resolved: object, actual: object) -> bool:

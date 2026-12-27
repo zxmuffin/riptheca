@@ -7,7 +7,6 @@ widget as file rows; the leading marker column colours both.
 
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -30,13 +29,11 @@ from infra.rich_widgets import (
 )
 
 _HEADER_MIN_ITEMS = 3
-_HEADER_MAX_ROWS = 3
+_DEFAULT_ROW_BUDGET = 10
 _MAX_LABEL = 26
+_FINISHED_PHASES = ("done", "failed", "cancelled")
 
 _ETA_WINDOW = 5
-_ETA_MIN_DONE = 2
-_ETA_MIN_SHARE = 0.2
-_ETA_CEILING_SECONDS = 2 * 3600
 _ETA_RATE_WINDOW = 12.0
 _ETA_MIN_ELAPSED = 3.0
 _ETA_MIN_SAMPLE_SPAN = 2.0
@@ -51,13 +48,6 @@ def _median(values: list[float]) -> float:
     if len(ordered) % 2:
         return ordered[middle]
     return (ordered[middle - 1] + ordered[middle]) / 2
-
-
-def _format_eta(seconds: float) -> str:
-    total = max(0, int(seconds))
-    hours, rest = divmod(total, 3600)
-    minutes, secs = divmod(rest, 60)
-    return f"{hours}:{minutes:02d}:{secs:02d}"
 
 
 class TaskMarkerColumn(ProgressColumn):
@@ -83,7 +73,10 @@ class MixedDescriptionColumn(TextColumn):
     """File title, or a bold scope header with a failed badge."""
 
     def render(self, task) -> Text:
-        if task.fields.get("kind") != "task":
+        kind = task.fields.get("kind")
+        if kind == "summary":
+            return Text(task.description, style=theme.TEXT_DIM_STYLE)
+        if kind != "task":
             return super().render(task)
         text = Text(
             f"▸ {task.description}",
@@ -129,22 +122,21 @@ class MixedBarColumn(StyledBarColumn):
 
 
 class MixedValueColumn(TaskProgressColumn):
-    """`done/total` for scope rows, `%` for file rows."""
+    """`%` for every row; an unknown total shows a placeholder."""
 
     def render(self, task) -> Text:
-        if task.fields.get("kind") == "task":
+        if task.fields.get("kind") in ("task", "summary"):
             if task.total is None:
                 return Text(
                     "…", style=theme.TASK_BAR_ACTIVE_STYLE
                 )
-            done_value = task.fields.get("done")
-            done = (
-                int(done_value)
-                if done_value is not None
-                else int(task.completed or 0)
+            percent = (
+                100.0 * float(task.completed or 0.0)
+                / float(task.total)
             )
+            percent = max(0.0, min(100.0, percent))
             text = Text(
-                f"{done}/{int(task.total)}", no_wrap=True
+                f"{int(round(percent))}%", no_wrap=True
             )
             text.stylize(
                 theme.TASK_BAR_FINISHED_STYLE
@@ -168,33 +160,35 @@ class MixedValueColumn(TaskProgressColumn):
 
 
 class MixedTimeColumn(StyledTimeRemainingColumn):
-    """Timer for files, ETA for scopes, placeholder for failures."""
+    """Timer for file rows, `done/total` counter for scope rows."""
 
     def render(self, task) -> Text:
         if task.fields.get("outcome") in ("failed", "cancelled"):
             return Text(
                 "-:--:--", style=theme.TASK_FAILED_STYLE
             )
-        if task.fields.get("kind") != "task":
+        if task.fields.get("kind") not in ("task", "summary"):
             return super().render(task)
-        if task.fields.get("paused"):
-            return Text(
-                "--:--:--", style=theme.TIME_FINISHED_STYLE
-            )
-        if task.finished:
-            return Text(
-                "-:--:--", style=theme.TIME_FINISHED_STYLE
-            )
-        eta = task.fields.get("eta")
-        if eta is None:
-            return Text(
-                "-:--:--", style=theme.TIME_FINISHED_STYLE
-            )
-        if eta > _ETA_CEILING_SECONDS:
-            return Text(">2h", style=theme.TIME_ACTIVE_STYLE)
-        return Text(
-            _format_eta(eta), style=theme.TIME_ACTIVE_STYLE
+        return self._render_counter(task)
+
+    @staticmethod
+    def _render_counter(task) -> Text:
+        """`done/total` counter; an unknown total shows a placeholder."""
+        if task.total is None:
+            return Text("…", style=theme.TASK_BAR_ACTIVE_STYLE)
+        done_value = task.fields.get("done")
+        done = (
+            int(done_value)
+            if done_value is not None
+            else int(task.completed or 0)
         )
+        text = Text(f"{done}/{int(task.total)}", no_wrap=True)
+        text.stylize(
+            theme.TASK_BAR_FINISHED_STYLE
+            if task.finished
+            else theme.TASK_BAR_ACTIVE_STYLE
+        )
+        return text
 
 
 def build_scoped_columns() -> list[ProgressColumn]:
@@ -256,6 +250,7 @@ class ScopeState:
     row_id: int | None = None
     header_visible: bool = False
     dismissed: bool = False
+    retired: bool = False
     done_at: list[float] = field(default_factory=list)
     durations: list[float] = field(default_factory=list)
     active_pct: dict[str, float] = field(default_factory=dict)
@@ -265,6 +260,7 @@ class ScopeState:
     started_at: float | None = None
     last_units: float = 0.0
     last_move_at: float | None = None
+    eta: float | None = None
 
     def marker(self, *, header: bool) -> Text:
         style = f"bold {self.color}" if header else self.color
@@ -317,7 +313,13 @@ class ScopeState:
     def eta_seconds(
         self, concurrency: int = 1, now: float | None = None
     ) -> float | None:
-        """Estimate remaining time from aggregate progress."""
+        """Remaining time from measured progress; None while waiting.
+
+        ``concurrency`` is kept for the caller contract and is not
+        used: a scope's share of the gate limit is unknown, so no
+        estimate may divide by it. Order: rate model, then the
+        completion-interval model, then no ETA at all.
+        """
         if self.total is None or self.total <= 0:
             return None
         remaining_units = max(
@@ -325,10 +327,19 @@ class ScopeState:
         )
         if remaining_units <= 0:
             return 0.0
+        if self.active == 0 and self.phase != "scanning":
+            return None
         rate_eta = self._rate_eta(remaining_units, now)
         if rate_eta is not None:
             return rate_eta
-        return self._duration_eta(concurrency)
+        return self._interval_eta(max(0, self.total - self.done))
+
+    def _stall_seconds(self) -> float:
+        """Stall guard tied to the observed rhythm, not a fixed limit."""
+        intervals = self._intervals()
+        if not intervals:
+            return _ETA_STALL_SECONDS
+        return max(_ETA_STALL_SECONDS, 2.0 * _median(intervals))
 
     def _rate_eta(
         self, remaining_units: float, now: float | None
@@ -343,7 +354,7 @@ class ScopeState:
             return None
         if (
             self.last_move_at is None
-            or current - self.last_move_at >= _ETA_STALL_SECONDS
+            or current - self.last_move_at >= self._stall_seconds()
         ):
             return None
         first_at, first_units = self.samples[0]
@@ -357,36 +368,19 @@ class ScopeState:
             return None
         return remaining_units / rate
 
-    def _duration_eta(self, concurrency: int) -> float | None:
-        """Fallback: per-item durations and interval windows."""
-        if self.total is None:
-            return None
-        if self.done < _ETA_MIN_DONE:
-            return None
-        if self.done < self.total * _ETA_MIN_SHARE:
-            return None
-        remaining = max(0, self.total - self.done)
-        if remaining == 0:
-            return 0.0
-        interval_eta = self._interval_eta(remaining)
-        if not self.durations:
-            return interval_eta
-        item_time = _median(self.durations)
-        parallel = max(1, min(max(1, concurrency), remaining))
-        duration_eta = item_time * math.ceil(remaining / parallel)
-        if interval_eta is None:
-            return duration_eta
-        return max(duration_eta, interval_eta)
-
-    def _interval_eta(self, remaining: int) -> float | None:
-        """Fallback: median completion interval times items left."""
-        intervals = [
+    def _intervals(self) -> list[float]:
+        """Completion intervals between consecutive finished items."""
+        return [
             later - earlier
             for earlier, later in zip(
                 self.done_at, self.done_at[1:]
             )
             if later > earlier
         ]
+
+    def _interval_eta(self, remaining: int) -> float | None:
+        """Measured fallback: median completion interval times left."""
+        intervals = self._intervals()
         if not intervals:
             return None
         return _median(intervals) * remaining
@@ -399,12 +393,15 @@ class ScopeRegistry:
         self,
         clock: Callable[[], float] = time.monotonic,
         concurrency: Callable[[], int] | None = None,
+        row_budget: int = _DEFAULT_ROW_BUDGET,
     ) -> None:
         self._clock = clock
         self._concurrency = concurrency or (lambda: 1)
+        self._row_budget = max(2, int(row_budget))
         self._scopes: dict[str, ScopeState] = {}
         self._file_scope: dict[str, str] = {}
         self._file_outcome: dict[str, str] = {}
+        self._summary_row_id: int | None = None
         self._next_ordinal = 0
 
     def set_concurrency_provider(
@@ -416,6 +413,16 @@ class ScopeRegistry:
     def task_count(self) -> int:
         return len(self._scopes)
 
+    def active_task_count(self) -> int:
+        """Scopes still in flight; finished ones do not smear the ETA."""
+        return sum(
+            1
+            for state in self._scopes.values()
+            if not state.dismissed
+            and not state.retired
+            and state.phase not in _FINISHED_PHASES
+        )
+
     def visible_rows(self) -> int:
         return sum(
             1
@@ -423,21 +430,56 @@ class ScopeRegistry:
             if state.header_visible
         )
 
+    def occupied_rows(self) -> int:
+        """Panel rows already spent: visible headers plus the summary."""
+        return self.visible_rows() + (
+            1 if self._summary_row_id is not None else 0
+        )
+
     def hidden_summary(self) -> tuple[int, int, int]:
-        hidden = [
-            state
-            for state in self._scopes.values()
-            if not state.header_visible
-            and (
-                state.total is None
-                or state.total >= _HEADER_MIN_ITEMS
-            )
-        ]
+        """Count, declared items and failures of the hidden tasks."""
+        hidden = self._window()[1]
         return (
             len(hidden),
             sum((state.total or 0) for state in hidden),
             sum(state.failed for state in hidden),
         )
+
+    def _eligible(self) -> list[ScopeState]:
+        """Scopes that want a header row, in window order."""
+        states = [
+            state
+            for state in self._scopes.values()
+            if not state.dismissed
+            and not state.retired
+            and self._wants_header(state)
+        ]
+        return sorted(
+            states,
+            key=lambda item: (
+                item.phase in _FINISHED_PHASES,
+                item.ordinal,
+            ),
+        )
+
+    @staticmethod
+    def _wants_header(state: ScopeState) -> bool:
+        return (
+            state.total is None
+            or state.total >= _HEADER_MIN_ITEMS
+            or state.phase in ("failed", "cancelled")
+            or state.phase == "scanning"
+        )
+
+    def _window(
+        self,
+    ) -> tuple[list[ScopeState], list[ScopeState]]:
+        """Split eligible scopes into visible headers and hidden ones."""
+        eligible = self._eligible()
+        if len(eligible) <= self._row_budget:
+            return eligible, []
+        head = self._row_budget - 1
+        return eligible[:head], eligible[head:]
 
     def state(self, scope_id: str) -> ScopeState | None:
         return self._scopes.get(scope_id)
@@ -454,6 +496,10 @@ class ScopeRegistry:
         phase: str = "downloading",
     ) -> None:
         state = self._scopes.get(scope_id)
+        # A retired scope id is reopened as a fresh attempt: its row
+        # is gone and no update may reach the dead state.
+        if state is not None and (state.dismissed or state.retired):
+            state = None
         if state is None:
             self._next_ordinal += 1
             state = ScopeState(
@@ -524,6 +570,28 @@ class ScopeRegistry:
         state.phase = phase
         state.active_pct.clear()
         self._sync(progress, state)
+
+    def retire_finished(self, progress: Progress) -> int:
+        """Drop every finished scope row; returns how many were retired.
+
+        A new attempt replaces the picture on screen: finished headers
+        leave the panel and stop feeding hidden_summary, while running
+        scopes are untouched.
+        """
+        retired = 0
+        for state in self._scopes.values():
+            if state.phase not in ("done", "failed", "cancelled"):
+                continue
+            if state.row_id is not None:
+                progress.remove_task(state.row_id)
+                state.row_id = None
+            state.header_visible = False
+            state.dismissed = True
+            state.retired = True
+            retired += 1
+        if retired:
+            self._apply_window(progress)
+        return retired
 
     def register_file(
         self,
@@ -604,6 +672,7 @@ class ScopeRegistry:
         )
 
     def rebuild(self, progress: Progress) -> None:
+        self._summary_row_id = None
         for state in self._scopes.values():
             state.row_id = None
             state.header_visible = False
@@ -627,69 +696,107 @@ class ScopeRegistry:
                 )
             else:
                 progress.update(state.row_id, paused=False)
+        if self._summary_row_id is not None:
+            progress.update(self._summary_row_id, paused=paused)
 
-    def _evict_finished_header(self, progress: Progress) -> bool:
-        finished = [
-            state
-            for state in self._scopes.values()
-            if state.header_visible
-            and state.phase in ("done", "failed", "cancelled")
-        ]
-        if not finished:
-            return False
-        state = min(finished, key=lambda item: item.ordinal)
-        if state.row_id is not None:
-            progress.remove_task(state.row_id)
-        state.row_id = None
-        state.header_visible = False
-        state.dismissed = True
-        return True
+    @staticmethod
+    def _summary_label(hidden: list[ScopeState]) -> str:
+        """`+ N tasks` / `+ N tasks · K failed item(s)` summary label."""
+        count = len(hidden)
+        failed = sum(state.failed for state in hidden)
+        word = "task" if count == 1 else "tasks"
+        label = f"+ {count} {word}"
+        if failed:
+            item_word = "item" if failed == 1 else "items"
+            label += f" · {failed} failed {item_word}"
+        return fit_display(label, _MAX_LABEL)
 
     def _sync(self, progress: Progress, state: ScopeState) -> None:
         if state.dismissed:
             return
         now = self._clock()
-        units = state.progress_units()
-        state.note_progress(now, units)
-        eta = state.eta_seconds(self._concurrency(), now)
-        wants = (
-            state.total is None
-            or state.total >= _HEADER_MIN_ITEMS
-            or state.phase in ("failed", "cancelled")
-        )
-        if not wants:
-            if state.header_visible and state.row_id is not None:
-                progress.remove_task(state.row_id)
-                state.row_id = None
-                state.header_visible = False
-            return
-        if not state.header_visible:
-            if self.visible_rows() >= _HEADER_MAX_ROWS:
-                if not self._evict_finished_header(progress):
-                    return
-            state.row_id = progress.add_task(
-                state.label,
-                total=state.total,
-                completed=units,
-                done=state.done,
-                kind="task",
-                marker=state.marker(header=True),
-                active=state.active,
-                failed=state.failed,
-                phase=state.phase,
-                eta=eta,
-            )
-            state.header_visible = True
-            return
+        state.note_progress(now, state.progress_units())
+        state.eta = state.eta_seconds(self._concurrency(), now)
+        self._apply_window(progress)
+
+    def _apply_window(self, progress: Progress) -> None:
+        """Own the row budget: headers, then the summary, then files."""
+        visible, hidden = self._window()
+        visible_ids = {state.id for state in visible}
+        for state in self._scopes.values():
+            if state.header_visible and state.id not in visible_ids:
+                self._drop_header(progress, state)
+        for state in visible:
+            if state.row_id is None:
+                state.row_id = progress.add_task(
+                    state.label,
+                    total=state.total,
+                    completed=state.progress_units(),
+                    done=state.done,
+                    kind="task",
+                    marker=state.marker(header=True),
+                    active=state.active,
+                    failed=state.failed,
+                    phase=state.phase,
+                )
+                state.header_visible = True
+            else:
+                progress.update(
+                    state.row_id,
+                    description=state.label,
+                    total=state.total,
+                    completed=state.progress_units(),
+                    done=state.done,
+                    active=state.active,
+                    failed=state.failed,
+                    phase=state.phase,
+                )
+        self._update_summary_row(progress, hidden)
+
+    def _drop_header(
+        self, progress: Progress, state: ScopeState
+    ) -> None:
+        """Remove a header row without retiring its scope."""
         if state.row_id is not None:
-            progress.update(
-                state.row_id,
-                description=state.label,
-                total=state.total,
-                completed=units,
-                done=state.done,
-                active=state.active,
-                failed=state.failed,
-                phase=state.phase,
-                eta=eta,
+            progress.remove_task(state.row_id)
+            state.row_id = None
+        state.header_visible = False
+    def _update_summary_row(
+        self, progress: Progress, hidden: list[ScopeState]
+    ) -> None:
+        """Render the reserved summary row, or drop it when none hides."""
+        if not hidden:
+            if self._summary_row_id is not None:
+                progress.remove_task(self._summary_row_id)
+                self._summary_row_id = None
+            return
+        failed = sum(state.failed for state in hidden)
+        done = sum(state.done for state in hidden)
+        completed = sum(state.progress_units() for state in hidden)
+        known = [
+            state.total
+            for state in hidden
+            if state.total is not None
+        ]
+        total = sum(known) if len(known) == len(hidden) else None
+        fields = dict(
+            kind="summary",
+            marker=Text(""),
+            done=done,
+            failed=failed,
+            active=sum(state.active for state in hidden),
+            phase="summary",
+        )
+        label = self._summary_label(hidden)
+        if self._summary_row_id is None:
+            self._summary_row_id = progress.add_task(
+                label, total=total, completed=completed, **fields
             )
+            return
+        progress.update(
+            self._summary_row_id,
+            description=label,
+            total=total,
+            completed=completed,
+            **fields,
+        )

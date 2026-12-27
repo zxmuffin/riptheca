@@ -13,7 +13,9 @@ _MODULES = (
     "server/task_runner.py",
     "infra/progress.py",
     "infra/config.py",
+    "infra/integrity.py",
     "infra/windows_notify.py",
+    "downloader/ytdlp_downloader.py",
     "resolvers/ytmusic_client.py",
     "resolvers/ytmusic_resolver.py",
     "main.py",
@@ -23,21 +25,21 @@ def _has_cyrillic(text: str) -> bool:
     return any(0x0400 <= ord(ch) <= 0x04FF for ch in text)
 
 
-def _string_literals(path: Path) -> list[str]:
+def _checked_tokens(path: Path) -> list[str]:
     source = path.read_text(encoding="utf-8")
     tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     return [
         token.string
         for token in tokens
-        if token.type == tokenize.STRING
+        if token.type in (tokenize.STRING, tokenize.COMMENT)
     ]
 
 
 @pytest.mark.parametrize("module", _MODULES)
-def test_ui_modules_have_no_cyrillic_literals(module):
+def test_shipped_modules_have_no_cyrillic_tokens(module):
     offenders = [
-        literal
-        for literal in _string_literals(Path(module))
-        if _has_cyrillic(literal)
+        text
+        for text in _checked_tokens(Path(module))
+        if _has_cyrillic(text)
     ]
     assert offenders == []

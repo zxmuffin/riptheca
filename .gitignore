@@ -28,6 +28,7 @@ env/
 config.cfg
 config_extended.cfg
 bin/
+logs/
 *.orig
 *.rej
 

@@ -90,7 +90,7 @@ def test_resolve_dispatches_music_playlist(mocker):
 
 def test_resolve_playlist_builds_music_metadata(mocker):
     resolver, client = make_resolver(
-        mocker, {"filenames_clean_music_titles": True}
+        mocker, {"music_clean_titles": True}
     )
     client.get_playlist.return_value = make_playlist()
     group = resolver._resolve_playlist(

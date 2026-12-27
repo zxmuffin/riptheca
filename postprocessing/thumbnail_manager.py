@@ -7,11 +7,10 @@ import hashlib
 import io
 import logging
 import os
-import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from mutagen.flac import Picture
 from mutagen.id3 import APIC, ID3, ID3NoHeaderError
@@ -21,6 +20,7 @@ from PIL import Image
 from core.exceptions import ThumbnailProcessingError
 from core.interfaces import IConfig, IThumbnailManager
 from infra.atomic import write_bytes_atomic
+from infra.config import read_int
 from infra.retry import retry_call
 from core.media import VIDEO_EXTENSIONS as _VIDEO_EXTENSIONS
 
@@ -49,9 +49,14 @@ def _url_lock(url: str) -> threading.Lock:
 def _read_cache(path: Path) -> Optional[bytes]:
     """Return cached bytes, None when missing or racing a writer."""
     try:
-        return path.read_bytes()
+        data = path.read_bytes()
     except OSError:
         return None
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+    return data
 
 
 class ThumbnailManager(IThumbnailManager):
@@ -138,7 +143,10 @@ class ThumbnailManager(IThumbnailManager):
 
     @staticmethod
     def _download(url: str) -> bytes:
-        with urlopen(url, timeout=15) as response:
+        request = Request(
+            url, headers={"User-Agent": "Riptheca/3.0"}
+        )
+        with urlopen(request, timeout=15) as response:
             return response.read()
 
     # ---------------------------------------------------------- transform
@@ -176,7 +184,7 @@ class ThumbnailManager(IThumbnailManager):
 
     # ------------------------------------------------------------- embed
     def embed_into_file(self, file_path: str, thumbnail_bytes: bytes) -> None:
-        # Mechanism only: does NOT consult embed_thumbnail_opus (that policy
+        # Mechanism only: does NOT consult music_embed_thumbnail_opus (that policy
         # belongs to PostProcessor).
         ext = Path(file_path).suffix.lower().lstrip(".")
         if ext in _VIDEO_EXTENSIONS:
@@ -227,20 +235,17 @@ class ThumbnailManager(IThumbnailManager):
         directory = Path(dir_path)
         directory.mkdir(parents=True, exist_ok=True)
         destination = directory / "cover.png"
-        fd, tmp = tempfile.mkstemp(
-            dir=str(directory), prefix=".cover-", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(thumbnail_bytes)
-            os.replace(tmp, str(destination))
-        except OSError:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        write_bytes_atomic(destination, thumbnail_bytes)
         return str(destination.resolve())
 
     # ------------------------------------------------------------- cleanup
-    def cleanup_cache(self, max_size_mb: int = 200) -> None:
+    def cleanup_cache(self, max_size_mb: Optional[int] = None) -> None:
+        if max_size_mb is None:
+            max_size_mb = read_int(
+                self.config, "cache_thumbnail_max_mb", 200, minimum=0
+            )
+        if max_size_mb <= 0:
+            return
         if not self.cache_dir.is_dir():
             return
         max_bytes = int(max_size_mb) * 1024 * 1024
@@ -253,7 +258,7 @@ class ThumbnailManager(IThumbnailManager):
                 stat = path.stat()
             except OSError:
                 continue
-            entries.append((stat.st_atime, path, stat.st_size))
+            entries.append((stat.st_mtime, path, stat.st_size))
             total_size += stat.st_size
 
         if total_size <= max_bytes:

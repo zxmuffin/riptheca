@@ -72,6 +72,9 @@ def test_existing_file_keeps_plain_message(mocker, tmp_path):
     target = tmp_path / "song.opus"
     target.write_bytes(b"audio")
     mocker.patch.object(downloader, "download", return_value=str(target))
+    mocker.patch.object(
+        downloader, "_verify_downloaded_file", return_value=None
+    )
     on_complete = mocker.Mock(side_effect=ValueError("bad"))
 
     _paths, failures = downloader.download_group_resilient(

@@ -24,15 +24,18 @@ if TYPE_CHECKING:
     from server.app import RipthecaServer
 
 logger = logging.getLogger("riptheca.console")
+app_logger = logging.getLogger(__name__)
 
 _NON_RETRYABLE = frozenset(
     {
         FailureCategory.BOT,
+        FailureCategory.BROKEN_FILE,
         FailureCategory.CONVERSION,
         FailureCategory.FORMAT_UNAVAILABLE,
         FailureCategory.POSTPROCESS,
         FailureCategory.JS_RUNTIME,
         FailureCategory.RATE_LIMIT,
+        FailureCategory.GEO_BLOCKED,
     }
 )
 
@@ -197,7 +200,9 @@ class ReleaseTaskRunner:
                 context_artist=context_artist,
             )
         if not groups:
-            self.server.progress.log("warning", f"No jobs resolved for {url}")
+            self.server.progress.log(
+                "warning", f"Nothing to download for {url}"
+            )
             self.server.tasks.mark_failed(
                 task_id, f"No jobs resolved for {url}"
             )
@@ -229,7 +234,7 @@ class ReleaseTaskRunner:
             ):
                 self.server.progress.log(
                     "warning",
-                    f"Cancelled at group {start + 1}/{len(groups)}",
+                    f"Stopped at group {start + 1} of {len(groups)}",
                 )
                 break
             batch = groups[start:start + window]
@@ -313,6 +318,7 @@ class ReleaseTaskRunner:
     ) -> None:
         # Network thumbnail fetch runs OUTSIDE the per-group lock.
         thumb = self.server.post_processor.fetch_thumbnail(job)
+        original_title = job.title
         path, job = self._reconcile_title(job, path)
         with lock:
             self.server.post_processor.process(path, job, covers, thumb)
@@ -331,7 +337,7 @@ class ReleaseTaskRunner:
             "info", f"Downloaded: {self.server._shorten_path(path)}"
         )
         removed = self.server._remove_retry_candidate(job)
-        self.server.tasks.remove_failed_track(job.url, job.title)
+        self.server.tasks.remove_failed_track(job.url, original_title)
         self.server._decrement_failed_counter(removed)
         self.server._stats_done()
         base = cursor.session_base or self.server._download_base()
@@ -387,9 +393,14 @@ class ReleaseTaskRunner:
                 "title rename failed for %s: %s", path, exc
             )
             return path, job
-        self.server.progress.log(
-            "info",
-            f"Renamed to fetched title: {target.name}",
+        mover = getattr(self.server.downloader, "move_index_entry", None)
+        if callable(mover):
+            mover(path, str(target))
+        app_logger.info(
+            "title rename for %s: %s -> %s",
+            job.url,
+            Path(path).name,
+            target.name,
         )
         return str(target), reconciled
 
@@ -399,8 +410,7 @@ class ReleaseTaskRunner:
         logger.warning(error)
         self.server.progress.log(
             "warning",
-            f"Failed: {job.title} - [{category.value}] "
-            f"{self.server._short_error(category, error)}",
+            self.server._failure_line(job.title, category, error),
         )
         if cursor is not None:
             cursor.failed_urls.add(job.url)
@@ -419,7 +429,11 @@ class ReleaseTaskRunner:
             )
         # Debounced persistence (P3): first failure flushes, bursts coalesce.
         self.server._record_failure(job, error, category)
-        if category is FailureCategory.RATE_LIMIT:
+        if category in (
+            FailureCategory.RATE_LIMIT,
+            FailureCategory.HTTP_429,
+            FailureCategory.BOT,
+        ):
             self.server._sync_f3_hint()
 
     def _run_retry_passes(
@@ -496,11 +510,10 @@ class ReleaseTaskRunner:
         if all_failures:
             self.server.progress.log(
                 "error",
-                f"Failed to download: "
+                f"Couldn't download "
                 f"{self.server._pluralize(len(all_failures), 'item', 'items')}",
             )
         self.server._flush_failures_now()
-        self.server.post_processor.cleanup_cache()
         cancelled = self.server.downloader.is_draining()
         self.server.progress.end_scope(
             task_id,

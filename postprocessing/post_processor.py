@@ -6,6 +6,8 @@ import logging
 from pathlib import Path
 from typing import Any, Optional, Set
 
+from mutagen import MutagenError
+
 from core.exceptions import ThumbnailProcessingError
 from core.interfaces import (
     IConfig,
@@ -60,7 +62,8 @@ class PostProcessor(IPostProcessor):
         """Fetch (or reuse cached) thumbnail bytes without any lock."""
         if job.mode == DownloadMode.VIDEO:
             return None
-        if not self.config.get("embed_thumbnail_mp3", True):
+        fmt = job.audio_format.value if job.audio_format else "mp3"
+        if not self._thumbnail_wanted(job, fmt):
             return None
         if not job.thumbnail_url:
             logger.warning("No thumbnail URL for %s", job.title)
@@ -78,10 +81,10 @@ class PostProcessor(IPostProcessor):
             # yt-dlp already embedded metadata and thumbnail for video.
             return
 
-        if self.config.get("embed_metadata", True):
+        if self.config.get("general_embed_metadata", True):
             try:
                 self.injector.inject(file_path, job)
-            except OSError as exc:
+            except (OSError, MutagenError) as exc:
                 # A tag write failure must not discard an already
                 # downloaded track; the thumbnail steps below are
                 # guarded the same way. ValueError stays a caller bug.
@@ -89,7 +92,8 @@ class PostProcessor(IPostProcessor):
                     "Cannot write metadata into %s: %s", file_path, exc
                 )
 
-        if not self.config.get("embed_thumbnail_mp3", True):
+        ext = Path(file_path).suffix.lower().lstrip(".")
+        if not self._thumbnail_wanted(job, ext):
             return
 
         if thumbnail is NO_THUMBNAIL_PREFETCH:
@@ -104,14 +108,10 @@ class PostProcessor(IPostProcessor):
             logger.warning("No thumbnail available for %s", file_path)
             return
 
-        ext = Path(file_path).suffix.lower().lstrip(".")
-        should_embed = ext != "opus" or bool(
-            self.config.get("embed_thumbnail_opus", False)
-        )
-        if should_embed:
+        if self._thumbnail_embed_enabled(ext):
             try:
                 self.thumbnails.embed_into_file(file_path, thumb)
-            except (OSError, ThumbnailProcessingError) as exc:
+            except (OSError, ThumbnailProcessingError, MutagenError) as exc:
                 # ValueError is a caller bug and must propagate.
                 logger.warning(
                     "Cannot embed thumbnail into %s: %s", file_path, exc
@@ -140,9 +140,7 @@ class PostProcessor(IPostProcessor):
         """Write cover.png from the container art; never raises."""
         if not (output_dir and group.thumbnail_url and group.jobs):
             return None
-        if not self.config.get("embed_thumbnail_mp3", True):
-            # Parity with process(): cover handling belongs to the
-            # embedding switch, not to a switch of its own.
+        if not self._thumbnail_any_enabled():
             return None
         first = group.jobs[0]
         if (
@@ -190,7 +188,25 @@ class PostProcessor(IPostProcessor):
     def _should_crop(self, job: DownloadJob) -> bool:
         if self._is_music_release(job):
             return True
-        return bool(self.config.get("crop_thumbnail", True))
+        return bool(self.config.get("video_to_audio_crop_thumbnail", True))
 
     def _should_save_cover(self, job: DownloadJob) -> bool:
         return self._is_music_release(job)
+
+    def _thumbnail_any_enabled(self) -> bool:
+        """True when at least one cover-embedding flag is on."""
+        return bool(
+            self.config.get("music_embed_thumbnail_mp3", True)
+        ) or bool(self.config.get("music_embed_thumbnail_opus", False))
+
+    def _thumbnail_embed_enabled(self, fmt: str) -> bool:
+        """Per-format cover-embedding switch (opus has its own flag)."""
+        if fmt == "opus":
+            return bool(self.config.get("music_embed_thumbnail_opus", False))
+        return bool(self.config.get("music_embed_thumbnail_mp3", True))
+
+    def _thumbnail_wanted(self, job: DownloadJob, fmt: str) -> bool:
+        """True when the file needs a thumbnail (embed or folder cover)."""
+        if self._thumbnail_embed_enabled(fmt):
+            return True
+        return self._should_save_cover(job) and self._thumbnail_any_enabled()

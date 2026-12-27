@@ -176,7 +176,7 @@ def _featured_config(mocker, enabled):
     config = mocker.Mock()
     config.get.side_effect = (
         lambda key, default=None: (
-            enabled if key == "embed_featured_artists" else default
+            enabled if key == "music_embed_featured_artists" else default
         )
     )
     return config
@@ -230,7 +230,7 @@ def _sort_config(mocker, enabled):
     config = mocker.Mock()
     config.get.side_effect = (
         lambda key, default=None: (
-            enabled if key == "embed_sort_tags" else default
+            enabled if key == "music_embed_sort_tags" else default
         )
     )
     return config

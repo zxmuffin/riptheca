@@ -32,7 +32,10 @@ def test_node_available_false(tmp_path):
 
 # ------------------------------------------------------- base_args
 def test_base_args_without_node(tmp_path):
+    cache = str(tmp_path.resolve().parent / ".cache" / "ytdlp")
     assert ytdlp_cli.base_args(tmp_path) == [
+        "--cache-dir",
+        cache,
         "--remote-components",
         "ejs:npm",
     ]
@@ -40,7 +43,10 @@ def test_base_args_without_node(tmp_path):
 
 def test_base_args_with_node(tmp_path):
     (tmp_path / binary_name("node")).write_text("")
+    cache = str(tmp_path.resolve().parent / ".cache" / "ytdlp")
     assert ytdlp_cli.base_args(tmp_path) == [
+        "--cache-dir",
+        cache,
         "--remote-components",
         "ejs:npm",
         "--js-runtime",
@@ -49,9 +55,12 @@ def test_base_args_with_node(tmp_path):
 
 
 def test_base_args_injected_probe_true(tmp_path):
+    cache = str(tmp_path.resolve().parent / ".cache" / "ytdlp")
     assert ytdlp_cli.base_args(
         tmp_path, node_available=lambda: True
     ) == [
+        "--cache-dir",
+        cache,
         "--remote-components",
         "ejs:npm",
         "--js-runtime",
@@ -61,9 +70,15 @@ def test_base_args_injected_probe_true(tmp_path):
 
 def test_base_args_injected_probe_false(tmp_path):
     (tmp_path / binary_name("node")).write_text("")
+    cache = str(tmp_path.resolve().parent / ".cache" / "ytdlp")
     assert ytdlp_cli.base_args(
         tmp_path, node_available=lambda: False
-    ) == ["--remote-components", "ejs:npm"]
+    ) == [
+        "--cache-dir",
+        cache,
+        "--remote-components",
+        "ejs:npm",
+    ]
 
 
 # ----------------------------------------------------- client_args
@@ -110,6 +125,11 @@ def test_client_args_custom_default():
         ),
         (
             {"youtube_audio_client": ""},
+            DownloadMode.AUDIO,
+            "default",
+        ),
+        (
+            {"youtube_audio_client": "web_embedded,visionos"},
             DownloadMode.AUDIO,
             "default",
         ),
@@ -224,3 +244,81 @@ def test_env_path_only(tmp_path, monkeypatch):
     assert result["PATH"].startswith(
         str(tmp_path) + os.pathsep
     )
+
+
+# ------------------------------------------- child output decoding
+CYRILLIC_ANSI = "Подключение".encode("cp1251")
+
+
+def test_decode_child_output_prefers_utf8():
+    raw = "Подключение".encode("utf-8")
+    assert ytdlp_cli.decode_child_output(raw) == "Подключение"
+
+
+def test_decode_child_output_falls_back_to_ansi(monkeypatch):
+    monkeypatch.setattr(ytdlp_cli, "ANSI_FALLBACK_CODEC", "cp1251")
+    assert (
+        ytdlp_cli.decode_child_output(CYRILLIC_ANSI) == "Подключение"
+    )
+
+
+def test_decode_child_output_passes_str_through():
+    assert (
+        ytdlp_cli.decode_child_output("already text")
+        == "already text"
+    )
+
+
+def test_iter_child_lines_decodes_ansi_stream(monkeypatch):
+    monkeypatch.setattr(ytdlp_cli, "ANSI_FALLBACK_CODEC", "cp1251")
+    stream = [
+        b"WARNING: ascii line\n",
+        b"ERROR: " + CYRILLIC_ANSI + b"\n",
+        b"next line\n",
+    ]
+    assert list(ytdlp_cli.iter_child_lines(stream)) == [
+        "WARNING: ascii line\n",
+        "ERROR: Подключение\n",
+        "next line\n",
+    ]
+
+
+def test_iter_child_lines_keeps_utf8_stream(monkeypatch):
+    monkeypatch.setattr(ytdlp_cli, "ANSI_FALLBACK_CODEC", "cp1251")
+    stream = ["Привет\n".encode("utf-8")]
+    assert list(ytdlp_cli.iter_child_lines(stream)) == ["Привет\n"]
+
+
+def test_iter_child_lines_passes_str_items():
+    assert list(ytdlp_cli.iter_child_lines(["a\n", "b\n"])) == [
+        "a\n",
+        "b\n",
+    ]
+
+
+def test_retry_args_defaults():
+    assert ytdlp_cli.retry_args() == [
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
+        "--extractor-retries",
+        "2",
+    ]
+
+
+def test_retry_args_read_config(mocker):
+    config = make_config(
+        mocker,
+        ytdlp_retries=1,
+        ytdlp_fragment_retries=2,
+        ytdlp_extractor_retries=0,
+    )
+    assert ytdlp_cli.retry_args(config) == [
+        "--retries",
+        "1",
+        "--fragment-retries",
+        "2",
+        "--extractor-retries",
+        "0",
+    ]

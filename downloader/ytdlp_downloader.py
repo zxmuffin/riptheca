@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import locale
 import logging
 import os
 import random
@@ -29,19 +28,19 @@ from core.naming import (
     titles_differ,
 )
 from downloader.pacing import (
-    COOLDOWN_LADDER,
     PacingBudget,
     RateLimitError,
     load_state,
     save_state,
 )
-from infra import ytdlp_cli
+from infra import integrity, ytdlp_cli
 from infra.binaries import binary_name
 from infra.config import (
     DEFAULTS,
     HARD_MAX_CONCURRENT_DOWNLOADS,
     read_float,
     read_int,
+    read_minute_list,
 )
 from infra.riptheca_logging import get_logger
 
@@ -192,10 +191,22 @@ class _ConversionError(RuntimeError):
     category = FailureCategory.CONVERSION
 
 
+class _BrokenFileError(RuntimeError):
+    """The media file on disk is corrupt; a forced re-download may fix it."""
+
+    category = FailureCategory.BROKEN_FILE
+
+
 class _JSChallengeError(RuntimeError):
     """yt-dlp could not solve the player JS challenge (n/sig)."""
 
     category = FailureCategory.JS_RUNTIME
+
+
+class _GeoBlockedError(RuntimeError):
+    """The uploader restricted this video to other countries."""
+
+    category = FailureCategory.GEO_BLOCKED
 
 
 def _last_error_line(lines: List[str]) -> str:
@@ -290,6 +301,10 @@ class _DrainedError(Exception):
     """Raised when new work is skipped because Safe Quit drains."""
 
 
+class _BatchAbortedError(Exception):
+    """Raised when a bot wall stops the current batch admitting work."""
+
+
 class DownloadGate:
     """Pause and concurrency gate for live yt-dlp slots.
 
@@ -302,6 +317,7 @@ class DownloadGate:
         self,
         limit: int = 4,
         pacing: Optional[PacingBudget] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> None:
         self._limit = self._clamp(limit)
         self._in_use = 0
@@ -311,6 +327,8 @@ class DownloadGate:
         # Hourly download budget and rate-limit cooldown; a bare
         # PacingBudget() has no budget and no cooldown (unbounded).
         self._pacing = pacing if pacing is not None else PacingBudget()
+        # Set by the downloader when YouTube answers with a bot wall.
+        self._abort_event = abort_event
 
     @staticmethod
     def _clamp(value: int) -> int:
@@ -347,6 +365,18 @@ class DownloadGate:
         with self._condition:
             return self._limit
 
+    def _aborting(self) -> bool:
+        """True while a bot wall stops the current batch admitting work.
+
+        The abort is scoped to the bot pause: once the pause expires,
+        starts are admitted again under the escalated pacing profile.
+        """
+        return (
+            self._abort_event is not None
+            and self._abort_event.is_set()
+            and self._pacing.is_blocked()
+        )
+
     def in_use(self) -> int:
         with self._condition:
             return self._in_use
@@ -363,6 +393,8 @@ class DownloadGate:
                     raise _CancelledError("Download cancelled")
                 if self._draining:
                     raise _DrainedError("Download drained")
+                if self._aborting():
+                    raise _BatchAbortedError("Batch aborted")
                 self._condition.wait(0.25)
 
     def acquire(self, stop_event: threading.Event) -> None:
@@ -372,6 +404,8 @@ class DownloadGate:
                     raise _CancelledError("Download cancelled")
                 if self._draining:
                     raise _DrainedError("Download drained")
+                if self._aborting():
+                    raise _BatchAbortedError("Batch aborted")
                 if (
                     not self._paused
                     and self._in_use < self._limit
@@ -404,6 +438,7 @@ class YTDLPDownloader(IDownloader):
         config: Optional[IConfig] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
         pacing_path: Optional[str] = None,
+        integrity_index_path: Optional[str] = None,
     ) -> None:
         self.bin_dir = Path(bin_dir).resolve()
         self.ytdlp_path = str(self.bin_dir / binary_name("yt-dlp"))
@@ -415,18 +450,33 @@ class YTDLPDownloader(IDownloader):
         # Written in stop() and read in _download_once, always under _proc_lock.
         self._stopping = False
         self._pacing = PacingBudget()
-        self._pacing.set_budget(self._downloads_per_hour())
+        self._pacing.set_budget(
+            self._downloads_per_hour(),
+            burst_minutes=self._download_burst_minutes(),
+        )
         # Persistence is opt-in (main.py passes the path); None keeps
         # the budget in memory only.
         self._pacing_path = Path(pacing_path) if pacing_path else None
         self._restore_pacing_state()
+        self._index = (
+            integrity.IntegrityIndex(Path(integrity_index_path))
+            if integrity_index_path
+            else integrity.IntegrityIndex()
+        )
+        self._last_durations: dict[str, Optional[float]] = {}
+        self._integrity_skip_warned = False
         self._rate_limit_hits = 0
         self._rate_limit_announced = False
+        self._bot_announced = False
+        self._bot_hits = 0
+        self._bot_pause_until = 0.0
         self._probe_in_flight = False
         self._state_lock = threading.Lock()
+        self._bot_abort = threading.Event()
         self._gate = DownloadGate(
             self._max_concurrent_downloads(),
             pacing=self._pacing,
+            abort_event=self._bot_abort,
         )
         # Audio runs a short pacing profile until a 403/429 shows up.
         self._sleep_escalated = False
@@ -439,6 +489,7 @@ class YTDLPDownloader(IDownloader):
     def stop(self) -> None:
         """Request cancellation; tree-kill every active yt-dlp process."""
         self._stop_event.set()
+        self._save_pacing_state()
         with self._proc_lock:
             self._stopping = True
             procs = list(self._active_procs)
@@ -469,6 +520,19 @@ class YTDLPDownloader(IDownloader):
     def concurrency(self) -> int:
         return self._gate.limit()
 
+    def refresh_pacing(self) -> None:
+        """Re-apply pacing after a session profile switch (F4/F5).
+
+        The gate limit and the hourly bucket are fixed at construction,
+        so a profile change has to push them again; every other pacing
+        value is read from config on each use.
+        """
+        self._gate.set_limit(self._max_concurrent_downloads())
+        self._pacing.set_budget(
+            self._downloads_per_hour(),
+            burst_minutes=self._download_burst_minutes(),
+        )
+
     def drain(self) -> None:
         """Stop starting new downloads; in-flight ones finish."""
         self._gate.drain()
@@ -479,6 +543,10 @@ class YTDLPDownloader(IDownloader):
     def is_rate_limited(self) -> bool:
         """True while a YouTube rate-limit cooldown blocks new starts."""
         return self._pacing.is_blocked()
+
+    def rate_limit_until(self) -> float:
+        """Epoch seconds when the cooldown lifts; 0.0 when free."""
+        return self._pacing.block_until()
 
     def force_resume(self) -> bool:
         """Arm a one-download probe out of the rate-limit cooldown.
@@ -501,6 +569,16 @@ class YTDLPDownloader(IDownloader):
             "max_downloads_per_hour",
             int(DEFAULTS["max_downloads_per_hour"]),
             minimum=0,
+        )
+
+    def _download_burst_minutes(self) -> int:
+        """Burst of the hourly budget in minutes (ADR 0017)."""
+        return read_int(
+            self.config,
+            "download_burst_minutes",
+            int(DEFAULTS["download_burst_minutes"]),
+            minimum=1,
+            maximum=60,
         )
 
     def _restore_pacing_state(self) -> None:
@@ -529,10 +607,11 @@ class YTDLPDownloader(IDownloader):
         with self._state_lock:
             if not probe:
                 self._rate_limit_hits += 1
-            rung = max(
-                1, min(self._rate_limit_hits, len(COOLDOWN_LADDER))
+            ladder = read_minute_list(
+                self.config, "rate_limit_cooldown_minutes"
             )
-            cooldown = COOLDOWN_LADDER[rung - 1]
+            rung = max(1, min(self._rate_limit_hits, len(ladder)))
+            cooldown = ladder[rung - 1]
         deadline = self._pacing.rate_limit_hit(cooldown)
         self._save_pacing_state()
         logger.warning(
@@ -540,6 +619,50 @@ class YTDLPDownloader(IDownloader):
             time.strftime("%H:%M", time.localtime(deadline)),
         )
         return deadline
+
+    def _note_bot_detection(self) -> float:
+        """Abort the batch and pause; a bot wall is not per-item.
+
+        Every further start of the same session hits the same wall, so
+        the gate stops admitting work for the current batch, the audio
+        pacing profile escalates to the configured intervals and the
+        pause walks a ladder on repeated waves.
+        """
+        with self._state_lock:
+            self._sleep_escalated = True
+            now = time.time()
+            # One rung per wave: jobs already in flight report the same
+            # wall and must not walk the ladder on their own.
+            if now >= self._bot_pause_until:
+                self._bot_hits += 1
+            ladder = read_minute_list(
+                self.config, "bot_cooldown_minutes"
+            )
+            rung = max(1, min(self._bot_hits, len(ladder)))
+            cooldown = ladder[rung - 1]
+            self._bot_pause_until = now + cooldown
+        self._bot_abort.set()
+        deadline = self._pacing.soft_block(cooldown)
+        self._save_pacing_state()
+        logger.warning(
+            "YouTube bot detection; batch aborted, new downloads "
+            "paused until %s",
+            time.strftime("%H:%M", time.localtime(deadline)),
+        )
+        return deadline
+
+    def _announce_bot_detection(
+        self, progress_reporter: IProgressReporter
+    ) -> None:
+        with self._state_lock:
+            if self._bot_announced:
+                return
+            self._bot_announced = True
+        progress_reporter.log(
+            "warning",
+            "YouTube flagged us as a bot — batch paused. "
+            "Set up cookies in config.cfg if this keeps happening",
+        )
 
     def _announce_rate_limit(
         self, progress_reporter: IProgressReporter, probe: bool = False
@@ -552,11 +675,11 @@ class YTDLPDownloader(IDownloader):
         until = self._pacing.block_until()
         stamp = time.strftime("%H:%M", time.localtime(until))
         if probe:
-            text = f"Still rate-limited - pausing until {stamp}"
+            text = f"Still rate-limited — pausing until {stamp}"
         else:
             text = (
-                "YouTube rate limit - pausing downloads until "
-                f"{stamp} (F3 = try now)"
+                "YouTube rate limit — pausing downloads until "
+                f"{stamp} (press F3 to try now)"
             )
         progress_reporter.log("warning", text)
 
@@ -564,7 +687,10 @@ class YTDLPDownloader(IDownloader):
         self, progress_reporter: IProgressReporter
     ) -> None:
         """A successful download lifts the cooldown and resets the ladder."""
+        was_blocked = self._pacing.is_blocked()
         self._pacing.clear_block()
+        if was_blocked:
+            self._save_pacing_state()
         with self._state_lock:
             self._probe_in_flight = False
             if not self._rate_limit_announced:
@@ -588,8 +714,14 @@ class YTDLPDownloader(IDownloader):
 
     @staticmethod
     def _is_rate_limit_text(stderr_lower: str) -> bool:
-        """YouTube announces the account rate limit with this wording."""
-        if "rate-limited" in stderr_lower:
+        """YouTube announces a rate limit with these markers."""
+        if (
+            "rate-limited" in stderr_lower
+            or "rate limit" in stderr_lower
+            or "too many requests" in stderr_lower
+            or "http error 429" in stderr_lower
+            or "429: too many requests" in stderr_lower
+        ):
             return True
         return (
             "content isn" in stderr_lower
@@ -627,7 +759,11 @@ class YTDLPDownloader(IDownloader):
         return f"{job.url}#{job.mode.value}#{fmt}"
 
     def download(
-        self, job: DownloadJob, progress_reporter: IProgressReporter
+        self,
+        job: DownloadJob,
+        progress_reporter: IProgressReporter,
+        *,
+        force_overwrite: bool = False,
     ) -> str:
         """Download a single job, retrying transient failures."""
         task_id = self._task_id(job)
@@ -642,9 +778,16 @@ class YTDLPDownloader(IDownloader):
                     raise _CancelledError("Download cancelled")
                 try:
                     result = self._download_once(
-                        job, progress_reporter, task_id
+                        job,
+                        progress_reporter,
+                        task_id,
+                        force_overwrite=force_overwrite,
                     )
-                except (_CancelledError, _DrainedError):
+                except (
+                    _CancelledError,
+                    _DrainedError,
+                    _BatchAbortedError,
+                ):
                     outcome = "cancelled"
                     raise
                 except RateLimitError:
@@ -652,6 +795,10 @@ class YTDLPDownloader(IDownloader):
                         progress_reporter, probe=self._probe_in_flight
                     )
                     self._probe_in_flight = False
+                    raise
+                except _BotDetectionError:
+                    self._note_bot_detection()
+                    self._announce_bot_detection(progress_reporter)
                     raise
                 except _RetryableDownloadError as exc:
                     if attempt < attempts:
@@ -664,9 +811,19 @@ class YTDLPDownloader(IDownloader):
                         )
                         self._safe_sleep(sleep_seconds)
                         continue
+                    if exc.category is FailureCategory.HTTP_429:
+                        self._note_rate_limit(probe=self._probe_in_flight)
+                        self._announce_rate_limit(
+                            progress_reporter, probe=self._probe_in_flight
+                        )
+                        self._probe_in_flight = False
                     raise
                 outcome = "done"
                 self._rate_limit_hits = 0
+                self._bot_hits = 0
+                self._bot_pause_until = 0.0
+                self._bot_abort.clear()
+                self._bot_announced = False
                 self._finish_rate_limit_pause(progress_reporter)
                 return result
             raise RuntimeError("unreachable")
@@ -686,6 +843,8 @@ class YTDLPDownloader(IDownloader):
         job: DownloadJob,
         progress_reporter: IProgressReporter,
         task_id: str,
+        *,
+        force_overwrite: bool = False,
     ) -> str:
         """Perform a single yt-dlp invocation; no task lifecycle here."""
         self._gate.wait(self._stop_event)
@@ -703,6 +862,7 @@ class YTDLPDownloader(IDownloader):
         release_date = self._make_tmp(".release_date.txt")
         release_year = self._make_tmp(".release_year.txt")
         actual_title = self._make_tmp(".title.txt")
+        duration = self._make_tmp(".duration.txt")
 
         # Args are built inside the slot: -N for video depends on how many
         # downloads are live right now, so the gate must be acquired first.
@@ -720,13 +880,14 @@ class YTDLPDownloader(IDownloader):
                     + self._common_args(job)
                     + self._mode_args(job)
                     + ["-o", template]
-                    + self._overwrite_args()
+                    + self._overwrite_args(force_overwrite)
                     + [
                         "--print-to-file", "after_move:filepath", files_json,
                         "--print-to-file", "upload_date", upload_date,
                         "--print-to-file", "release_date", release_date,
                         "--print-to-file", "release_year", release_year,
                         "--print-to-file", "after_move:title", actual_title,
+                        "--print-to-file", "duration", duration,
                         job.url,
                     ]
                 )
@@ -750,9 +911,6 @@ class YTDLPDownloader(IDownloader):
                     args,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding=locale.getpreferredencoding(False),
-                    errors="replace",
                     env=self._get_env(),
                 )
                 with self._proc_lock:
@@ -778,7 +936,9 @@ class YTDLPDownloader(IDownloader):
 
                 if proc.stdout is not None:
                     saw_template = False
-                    for raw_line in proc.stdout:
+                    for raw_line in ytdlp_cli.iter_child_lines(
+                        proc.stdout
+                    ):
                         line = raw_line.strip()
                         if not line:
                             continue
@@ -829,6 +989,17 @@ class YTDLPDownloader(IDownloader):
                     tail = list(recent_lines)
                     stderr_tail = "\n".join(tail).lower()
                     error_line = _last_error_line(tail)
+                    # yt-dlp can finalise the output and still exit
+                    # non-zero (a skipped HLS fragment); the file must
+                    # not sit on disk for the next retry pass.
+                    produced = self._read_first_line(files_json)
+                    if produced:
+                        get_logger("ytdlp").warning(
+                            "discarding output of failed job %s: %s",
+                            job.url,
+                            produced,
+                        )
+                        self._cleanup_tmp(produced)
                     # Evidence survives debug=false and --no-warnings.
                     get_logger("ytdlp").warning(
                         "yt-dlp failed for %s (rc=%s); last output:\n%s",
@@ -851,6 +1022,7 @@ class YTDLPDownloader(IDownloader):
                     upload_date_path=upload_date,
                     release_date_path=release_date,
                     release_year_path=release_year,
+                    is_playlist=job.is_playlist,
                 )
                 downloaded_title = self._read_first_line(actual_title)
                 if self._title_mismatch(job.title, downloaded_title):
@@ -861,11 +1033,7 @@ class YTDLPDownloader(IDownloader):
                         job.title,
                         downloaded_title,
                     )
-                    progress_reporter.log(
-                        "warning",
-                        f"Title mismatch: {job.title} -> "
-                        f"{downloaded_title}",
-                    )
+                self._store_duration(task_id, duration)
                 return final_path
         finally:
             with self._proc_lock:
@@ -879,6 +1047,7 @@ class YTDLPDownloader(IDownloader):
                 release_date,
                 release_year,
                 actual_title,
+                duration,
             )
 
     def _classify_error(
@@ -889,6 +1058,37 @@ class YTDLPDownloader(IDownloader):
         url: str,
     ) -> Exception:
         """Map a failed run to a retryable or fatal exception."""
+        # yt-dlp records an ERROR from an internal retry and then
+        # succeeds; only the final ERROR line names the real cause.
+        # Non-ERROR lines stay: rate-limit markers live there.
+        lines = stderr_lower.splitlines()
+        final_error = _last_error_line(lines)
+        stderr_lower = "\n".join(
+            line
+            for line in lines
+            if "po token" not in line
+            and "sabr-only" not in line
+            and (
+                line is final_error
+                or not line.upper().startswith("ERROR:")
+            )
+        )
+        # Geo restriction is deterministic and its tail embeds a huge
+        # country list, so it is matched before the numeric branches.
+        # Every marker is ASCII on purpose: the merged pipe can carry
+        # U+FFFD in place of non-ASCII text.
+        if any(
+            marker in stderr_lower
+            for marker in (
+                "available in your country",
+                "blocked it in your country",
+                "unavailable in your location",
+                "not available in your location",
+            )
+        ):
+            return _GeoBlockedError(
+                f"yt-dlp geo-blocked for {url}: {last_line}"
+            )
         if (
             "sign in to confirm" in stderr_lower
             or "not a bot" in stderr_lower
@@ -896,14 +1096,30 @@ class YTDLPDownloader(IDownloader):
             return _BotDetectionError(
                 f"yt-dlp bot detection for {url}: {last_line}"
             )
-        if "403" in stderr_lower or "forbidden" in stderr_lower:
+        if any(
+            marker in stderr_lower
+            for marker in (
+                "http error 403",
+                "403: forbidden",
+                "403 forbidden",
+                "status code 403",
+            )
+        ):
             self._sleep_escalated = True
             return _RetryableDownloadError(
                 f"yt-dlp HTTP 403 for {url}",
                 returncode,
                 FailureCategory.HTTP_403,
             )
-        if "429" in stderr_lower or "too many requests" in stderr_lower:
+        if any(
+            marker in stderr_lower
+            for marker in (
+                "http error 429",
+                "429: too many requests",
+                "status code 429",
+                "too many requests",
+            )
+        ):
             self._sleep_escalated = True
             return _RetryableDownloadError(
                 f"yt-dlp HTTP 429 for {url}",
@@ -922,9 +1138,39 @@ class YTDLPDownloader(IDownloader):
                 returncode,
                 FailureCategory.TIMEOUT,
             )
+        if any(
+            marker in stderr_lower
+            for marker in (
+                "connection aborted",
+                "connection reset",
+                "connectionreseterror",
+                "connectionabortederror",
+                "connection refused",
+                "remotedisconnected",
+                "incompleteread",
+                "eof occurred in violation of protocol",
+                "got error: 0 bytes read",
+                "did not get any data blocks",
+                "fragment not found",
+                "skipping fragment",
+            )
+        ):
+            return _RetryableDownloadError(
+                f"yt-dlp network error for {url}: {last_line}",
+                returncode,
+                FailureCategory.NETWORK,
+            )
         if "requested format is not available" in stderr_lower:
             return _FormatUnavailableError(
                 f"yt-dlp format unavailable for {url}: {last_line}"
+            )
+        if (
+            "unable to obtain file audio codec" in stderr_lower
+            or "file is corrupt" in stderr_lower
+            or "invalid data found when processing input" in stderr_lower
+        ):
+            return _BrokenFileError(
+                f"yt-dlp broken file for {url}: {last_line}"
             )
         if "conversion failed" in stderr_lower or (
             "postprocessing" in stderr_lower
@@ -940,10 +1186,7 @@ class YTDLPDownloader(IDownloader):
             return _JSChallengeError(
                 f"yt-dlp JS challenge failed for {url}: {last_line}"
             )
-        if (
-            "did not get any data blocks" in stderr_lower
-            or "only images are available" in stderr_lower
-        ):
+        if "only images are available" in stderr_lower:
             return _FormatUnavailableError(
                 f"yt-dlp found no downloadable stream for {url}: "
                 f"{last_line}"
@@ -963,16 +1206,29 @@ class YTDLPDownloader(IDownloader):
 
     def _retry_attempts(self) -> int:
         return read_int(
-            self.config, "retry_403_attempts", 2, minimum=0, maximum=5
+            self.config,
+            "job_retries",
+            DEFAULTS["job_retries"],
+            minimum=0,
+            maximum=5,
         )
 
-    def _retry_sleep_seconds(self) -> float:
-        return read_float(
+    def _retry_sleep_seconds(self) -> int:
+        return read_int(
             self.config,
-            "retry_403_sleep_seconds",
-            8.0,
-            minimum=0.0,
-            maximum=60.0,
+            "job_retry_sleep_seconds",
+            DEFAULTS["job_retry_sleep_seconds"],
+            minimum=0,
+            maximum=60,
+        )
+
+    def _ytdlp_retry_sleep_seconds(self) -> int:
+        return read_int(
+            self.config,
+            "ytdlp_retry_sleep_seconds",
+            DEFAULTS["ytdlp_retry_sleep_seconds"],
+            minimum=0,
+            maximum=60,
         )
 
     def _run_job_safe(
@@ -987,8 +1243,8 @@ class YTDLPDownloader(IDownloader):
         bool, Optional[str], Optional[str], FailureCategory | None
     ]:
         try:
-            path = self.download(job, reporter)
-        except _DrainedError:
+            path = self._download_verified(job, reporter)
+        except (_DrainedError, _BatchAbortedError):
             return (False, None, None, None)
         except _CancelledError:
             raise
@@ -1028,6 +1284,156 @@ class YTDLPDownloader(IDownloader):
                     )
                 return (False, None, msg, FailureCategory.POSTPROCESS)
         return (True, path, None, FailureCategory.UNKNOWN)
+
+    def _download_verified(
+        self, job: DownloadJob, reporter: IProgressReporter
+    ) -> str:
+        """Download a job and verify the file; one forced retry on damage."""
+        try:
+            path = self.download(job, reporter)
+        except _BrokenFileError as exc:
+            return self._forced_redownload(job, reporter, str(exc))
+        problem = self._verify_downloaded_file(job, path)
+        if problem is None:
+            return path
+        return self._forced_redownload(job, reporter, problem)
+
+    def _forced_redownload(
+        self,
+        job: DownloadJob,
+        reporter: IProgressReporter,
+        problem: str,
+    ) -> str:
+        if not self._auto_overwrite_broken():
+            raise _BrokenFileError(
+                f"integrity check failed for {job.url}: {problem}"
+            )
+        logger.warning(
+            "Integrity check failed for %s: %s - re-downloading "
+            "with --force-overwrites",
+            job.url,
+            problem,
+        )
+        try:
+            path = self.download(job, reporter, force_overwrite=True)
+        except _BrokenFileError as exc:
+            raise _BrokenFileError(
+                f"integrity check failed for {job.url} after forced "
+                f"re-download: {exc}"
+            ) from exc
+        remaining = self._verify_downloaded_file(job, path)
+        if remaining is not None:
+            raise _BrokenFileError(
+                f"integrity check failed for {job.url} after forced "
+                f"re-download: {remaining}"
+            )
+        return path
+
+    def _auto_overwrite_broken(self) -> bool:
+        if self.config is None:
+            return True
+        return bool(self.config.get("overwrite_broken", True))
+
+    def _verify_downloaded_file(
+        self, job: DownloadJob, path: str
+    ) -> Optional[str]:
+        """Run the inline L1+L3 check; return a problem text or None."""
+        target = Path(path)
+        if not target.is_file() or not self._integrity_available():
+            return None
+        kind = "video" if job.mode == DownloadMode.VIDEO else "audio"
+        rel = integrity.relative_key(self._download_base(), target)
+        problems = integrity.check_file(
+            target,
+            self.bin_dir,
+            kind=kind,
+            expected=self._fresh_reference(target, job),
+            deep=False,
+        )
+        if problems:
+            return "; ".join(
+                f"{problem.level}: {problem.reason}"
+                for problem in problems
+            )
+        self._record_integrity_index(job, target, rel)
+        return None
+
+    def _fresh_reference(
+        self, target: Path, job: DownloadJob
+    ) -> Optional[dict]:
+        """Return the L3 reference from the just-reported download.
+
+        A stored ``IntegrityIndex`` record may describe an earlier file
+        at the same path, so the inline check compares the fresh file
+        with the duration yt-dlp reported for this download instead.
+        The fresh reference is recorded after the check passes.
+        """
+        try:
+            size = target.stat().st_size
+        except OSError:
+            return None
+        with self._state_lock:
+            duration = self._last_durations.get(
+                self._task_id(job)
+            )
+        if duration is None or duration <= 0:
+            return None
+        return {"duration": float(duration), "size": size}
+
+    def _integrity_available(self) -> bool:
+        missing = integrity.missing_binaries(self.bin_dir)
+        if not missing:
+            return True
+        if not self._integrity_skip_warned:
+            self._integrity_skip_warned = True
+            logger.warning(
+                "Integrity check skipped: %s not found in %s",
+                ", ".join(missing),
+                self.bin_dir,
+            )
+        return False
+
+    def _record_integrity_index(
+        self, job: DownloadJob, target: Path, rel: str
+    ) -> None:
+        try:
+            size = target.stat().st_size
+        except OSError:
+            return
+        with self._state_lock:
+            duration = self._last_durations.get(self._task_id(job))
+        self._index.record(rel, duration=duration, size=size)
+
+    def move_index_entry(self, old_path: str, new_path: str) -> bool:
+        """Move an integrity reference after a rename; True when moved."""
+        base = self._download_base()
+        old_rel = integrity.relative_key(base, Path(old_path))
+        new_rel = integrity.relative_key(base, Path(new_path))
+        if self._index.rename(old_rel, new_rel):
+            self._index.flush()
+            return True
+        return False
+
+    def _download_base(self) -> Path:
+        folder = "~/Downloads"
+        if self.config is not None:
+            folder = str(
+                self.config.get("download_folder", folder) or folder
+            )
+        return Path(os.path.expanduser(folder))
+
+    def _store_duration(self, task_id: str, duration_path: str) -> None:
+        raw = self._read_first_line(duration_path)
+        value: Optional[float] = None
+        if raw is not None:
+            try:
+                parsed = float(raw)
+            except ValueError:
+                parsed = 0.0
+            if parsed > 0:
+                value = parsed
+        with self._state_lock:
+            self._last_durations[task_id] = value
 
     def download_group_resilient(
         self,
@@ -1099,15 +1505,9 @@ class YTDLPDownloader(IDownloader):
         # trail explaining an empty format list; keeping them costs
         # nothing because they only reach the yt-dlp log file.
         args: List[str] = ["--newline"]
-        # Keep yt-dlp's own cache (player JS, EJS solver) between runs:
-        # without it the player script is re-downloaded for every track.
-        args += ["--cache-dir", str(Path.cwd() / ".cache" / "ytdlp")]
-        # CDN retries: yt-dlp defaults to 10, which turns one dead
-        # googlevideo edge into ten requests and ten ERROR lines.
-        args += ["--retries", "3"]
-        # One 403-heavy manifest used to spin 10 retries per fragment,
-        # stretching Safe Quit waits into minutes.
-        args += ["--fragment-retries", "3"]
+        # yt-dlp's cache dir comes from ytdlp_cli.base_args (shared);
+        # the retry trio is shared with the resolver (ytdlp_cli.retry_args).
+        args += ytdlp_cli.retry_args(self.config)
         args += ytdlp_cli.base_args(
             self.bin_dir,
             node_available=self._node_available,
@@ -1118,23 +1518,17 @@ class YTDLPDownloader(IDownloader):
                 args.append("--geo-bypass")
             args += self._sleep_args(job)
             args += [
-                "--extractor-retries",
-                str(
-                    self.config.get(
-                        "extractor_retries", DEFAULTS["extractor_retries"]
-                    )
-                ),
                 "--retry-sleep",
-                str(self.config.get("retry_sleep", 5)),
+                str(self._ytdlp_retry_sleep_seconds()),
             ]
             args += ytdlp_cli.client_args(self.config, job.mode)
 
         args += self._cookie_args()
 
         if self.config is not None and job.mode == DownloadMode.VIDEO:
-            if self.config.get("embed_metadata", True):
+            if self.config.get("general_embed_metadata", True):
                 args.append("--embed-metadata")
-            if self.config.get("embed_chapters", True):
+            if self.config.get("video_embed_chapters", True):
                 args.append("--embed-chapters")
 
         args += ["--progress-template", _PROGRESS_TEMPLATE]
@@ -1142,15 +1536,37 @@ class YTDLPDownloader(IDownloader):
         return args
 
     def _sleep_args(self, job: DownloadJob) -> List[str]:
-        """Pacing flags: audio keeps a short profile until a 403/429."""
+        """Pacing flags: audio keeps the audio_* profile until escalation."""
         if self.config is None:
             return []
         if job.mode == DownloadMode.AUDIO and not self._sleep_escalated:
-            requests, low, high = 0.2, 1, 2
+            requests = read_float(
+                self.config,
+                "audio_sleep_requests",
+                float(DEFAULTS["audio_sleep_requests"]),
+                minimum=0.0,
+                maximum=10.0,
+            )
+            low = read_int(
+                self.config,
+                "audio_min_sleep_interval",
+                int(DEFAULTS["audio_min_sleep_interval"]),
+                minimum=0,
+                maximum=60,
+            )
+            high = read_int(
+                self.config,
+                "audio_max_sleep_interval",
+                int(DEFAULTS["audio_max_sleep_interval"]),
+                minimum=0,
+                maximum=60,
+            )
         else:
             requests = self.config.get("sleep_requests", 0.5)
             low = self.config.get("min_sleep_interval", 1)
             high = self.config.get("max_sleep_interval", 5)
+        if high < low:
+            high = low
         return [
             "--sleep-requests",
             str(requests),
@@ -1229,12 +1645,14 @@ class YTDLPDownloader(IDownloader):
             remux_ext,
         ]
 
-        if self.config is None or self.config.get("embed_thumbnail_mp3", True):
+        if self.config is None or self.config.get("music_embed_thumbnail_mp3", True):
             args.append("--embed-thumbnail")
         args += ["-N", str(self._fragments_for_video())]
         return args
 
-    def _overwrite_args(self) -> List[str]:
+    def _overwrite_args(self, force: bool = False) -> List[str]:
+        if force:
+            return ["--force-overwrites"]
         mode = (
             str(
                 self.config.get("overwrite", DEFAULTS["overwrite"])
@@ -1313,7 +1731,7 @@ class YTDLPDownloader(IDownloader):
         return read_int(
             self.config,
             "max_concurrent_downloads",
-            4,
+            int(DEFAULTS["max_concurrent_downloads"]),
             minimum=1,
             maximum=HARD_MAX_CONCURRENT_DOWNLOADS,
         )
@@ -1332,10 +1750,14 @@ class YTDLPDownloader(IDownloader):
         upload_date_path: str,
         release_date_path: str,
         release_year_path: str,
+        *,
+        is_playlist: bool = False,
     ) -> str:
-        if self.config is None or not self.config.get(
-            "filenames_include_release_date", False
-        ):
+        if is_playlist:
+            key, default = "video_date_prefix_playlist", True
+        else:
+            key, default = "video_date_prefix_standalone", False
+        if self.config is None or not self.config.get(key, default):
             return file_path
         p = Path(file_path)
         if not p.exists():

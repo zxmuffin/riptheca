@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -46,14 +47,74 @@ def test_playlist_full_pipeline(pipeline, mocker):
     assert record.status.value == "completed"
     assert len(record.downloaded) == 3
     folder = _playlist_dir(pipeline)
-    assert (folder / "01 - V1.mp4").exists()
-    assert (folder / "02 - V2.mp4").exists()
-    assert (folder / "03 - V3.mp4").exists()
+    assert (folder / "0000.00.00 - V1.mp4").exists()
+    assert (folder / "0000.00.00 - V2.mp4").exists()
+    assert (folder / "0000.00.00 - V3.mp4").exists()
+
+
+def test_playlist_date_prefix_off_keeps_plain_names(pipeline, mocker):
+    _setup_playlist(mocker, pipeline)
+    pipeline["config"].set("video_date_prefix_playlist", False)
+    install_popen(mocker)
+
+    task_id = start_download(
+        pipeline["client"], PLAYLIST_URL, mode="video", quality="720p"
+    )
+    record = wait_for_task(pipeline["server"].tasks, task_id)
+
+    assert record.status.value == "completed"
+    folder = _playlist_dir(pipeline)
+    assert (folder / "V1.mp4").exists()
+    assert (folder / "V2.mp4").exists()
+    assert (folder / "V3.mp4").exists()
+
+
+def test_playlist_repeat_download_adopts_numbered_files(
+    pipeline, mocker
+):
+    _setup_playlist(mocker, pipeline)
+    pipeline["config"].set("video_date_prefix_playlist", False)
+    folder = _playlist_dir(pipeline)
+    folder.mkdir(parents=True)
+    (folder / "01 - V1.mp4").write_bytes(b"x" * 8)
+    (folder / "02 - V2.mp4").write_bytes(b"x" * 8)
+    index_path = pipeline["tmp_dirs"]["tmp"] / "integrity_index.json"
+    index_path.write_text(
+        json.dumps(
+            {
+                "video/My Playlist/01 - V1.mp4": {
+                    "size": 8,
+                    "duration": 12.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    install_popen(mocker)
+
+    task_id = start_download(
+        pipeline["client"], PLAYLIST_URL, mode="video", quality="720p"
+    )
+    record = wait_for_task(pipeline["server"].tasks, task_id)
+
+    assert record.status.value == "completed"
+    assert len(record.downloaded) == 1
+    assert (folder / "V1.mp4").is_file()
+    assert (folder / "02 - V2.mp4").exists() is False
+    assert (folder / "V2.mp4").is_file()
+    assert (folder / "V3.mp4").is_file()
+    assert not (folder / "01 - V1.mp4").exists()
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    assert "video/My Playlist/01 - V1.mp4" not in data
+    assert data["video/My Playlist/V1.mp4"] == {
+        "size": 8,
+        "duration": 12.0,
+    }
 
 
 def test_playlist_include_release_date(pipeline, mocker):
     _setup_playlist(mocker, pipeline)
-    pipeline["config"].set("filenames_include_release_date", True)
+    pipeline["config"].set("video_date_prefix_playlist", True)
     install_popen(
         mocker,
         dates={"V1": "20210101", "V2": "20210202", "V3": "20210303"},
@@ -73,7 +134,7 @@ def test_playlist_include_release_date(pipeline, mocker):
 
 def test_playlist_include_release_date_missing_upload_date(pipeline, mocker):
     _setup_playlist(mocker, pipeline)
-    pipeline["config"].set("filenames_include_release_date", True)
+    pipeline["config"].set("video_date_prefix_playlist", True)
     install_popen(mocker)
 
     task_id = start_download(
@@ -159,7 +220,8 @@ def test_playlist_cover_comes_from_container_art(pipeline, mocker):
     )
     install_popen(mocker)
 
-    def fake_urlopen(url, *args, **kwargs):
+    def fake_urlopen(request, *args, **kwargs):
+        url = getattr(request, "get_full_url", lambda: request)()
         data = container if "container" in url else track
         handle = MagicMock()
         handle.__enter__.return_value.read.return_value = data

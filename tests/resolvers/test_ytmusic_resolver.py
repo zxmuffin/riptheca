@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+import time
 
 import pytest
 
 from core.interfaces import IConfig
 from core.models import DownloadMode, ReleaseType
 from infra.binaries import binary_name
+from infra.cache import DiskCache
 from resolvers import ytmusic_resolver
 from resolvers.ytmusic_resolver import YTMusicResolver
 
@@ -47,6 +49,13 @@ def make_resolver(mocker, config_values=None, cache_base_dir=None):
         client, config=config, cache_base_dir=cache_base_dir
     )
     return resolver, client
+
+
+def test_env_is_utf8(mocker):
+    resolver, _client = make_resolver(mocker)
+    env = resolver._get_env()
+    assert env["PYTHONIOENCODING"] == "utf-8"
+    assert env["PYTHONUTF8"] == "1"
 
 
 def make_album(**overrides):
@@ -276,7 +285,7 @@ def test_no_clean_for_atv(mocker):
 
 def test_no_clean_when_disabled(mocker):
     resolver, client = make_resolver(
-        mocker, config_values={"filenames_clean_music_titles": False}
+        mocker, config_values={"music_clean_titles": False}
     )
     client.get_album.return_value = make_album(
         tracks=[
@@ -441,11 +450,58 @@ def test_artist_empty_catalog_raises(mocker):
         },
     )
     with pytest.raises(
-        ValueError, match="Failed to fetch artist catalog"
+        ValueError, match="Artist catalog is empty"
     ):
         resolver._resolve_artist(
             "@handle", "url", DownloadMode.AUDIO, "mp3"
         )
+
+
+def test_artist_empty_catalog_not_cached(mocker):
+    resolver, client = make_resolver(mocker)
+    resolver._resolve_channel_id = mocker.Mock(return_value="UCxyz")
+    catalog = mocker.patch(
+        "resolvers.ytmusic_resolver.get_artist_catalog",
+        return_value={
+            "albums": {"items": []},
+            "singles": {"items": []},
+        },
+    )
+    for _ in range(2):
+        with pytest.raises(
+            ValueError, match="Artist catalog is empty"
+        ):
+            resolver._resolve_artist(
+                "@handle", "url", DownloadMode.AUDIO, "mp3"
+            )
+    assert catalog.call_count == 2
+    assert resolver._catalog_disk.get("UCxyz") is None
+    assert "UCxyz" not in resolver._catalog_cache
+
+
+def test_poisoned_empty_catalog_entry_dropped(mocker, tmp_path):
+    first, _ = make_resolver(mocker, cache_base_dir=tmp_path)
+    first._catalog_disk.set(
+        "UCpoison",
+        {
+            "albums": {"items": []},
+            "singles": {"items": []},
+        },
+    )
+    resolver, _ = make_resolver(mocker, cache_base_dir=tmp_path)
+    resolver._resolve_channel_id = mocker.Mock(return_value="UCpoison")
+    resolver._resolve_one = mocker.Mock(return_value=None)
+    catalog = mocker.patch(
+        "resolvers.ytmusic_resolver.get_artist_catalog",
+        return_value={
+            "albums": {"items": ["MPREb_a"]},
+            "singles": {"items": []},
+        },
+    )
+    resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3"
+    )
+    assert catalog.call_count == 1
 
 
 # --- _resolve_channel_id ---------------------------------------
@@ -855,29 +911,19 @@ def test_call_does_not_retry_deterministic(mocker):
     assert client.get_album.call_count == 1
 
 
-@pytest.mark.parametrize(
-    "values,expected",
-    [
-        ({}, 4),
-        ({"resolve_concurrency": 8}, 8),
-        ({"resolve_concurrency": 0}, 1),
-        ({"resolve_concurrency": 99}, 16),
-        ({"resolve_concurrency": "bad"}, 4),
-    ],
-)
-def test_resolve_concurrency_clamped(mocker, values, expected):
-    resolver, _ = make_resolver(mocker, config_values=values)
-    assert resolver._resolve_concurrency() == expected
+def test_resolve_concurrency_is_constant(mocker):
+    resolver, _ = make_resolver(mocker)
+    assert resolver._resolve_concurrency() == 4
 
 
 @pytest.mark.parametrize(
     "values,expected",
     [
         ({}, 3600.0),
-        ({"cache_ttl_minutes": 30}, 1800.0),
-        ({"cache_ttl_minutes": 0}, 0.0),
-        ({"cache_ttl_minutes": -5}, 0.0),
-        ({"cache_ttl_minutes": "bad"}, 3600.0),
+        ({"cache_memory_ttl_minutes": 30}, 1800.0),
+        ({"cache_memory_ttl_minutes": 0}, 0.0),
+        ({"cache_memory_ttl_minutes": -5}, 0.0),
+        ({"cache_memory_ttl_minutes": "bad"}, 3600.0),
     ],
 )
 def test_cache_ttl_seconds(mocker, values, expected):
@@ -887,6 +933,7 @@ def test_cache_ttl_seconds(mocker, values, expected):
 
 class _NullDisk:
     namespace = "null"
+    ttl_seconds = None
 
     def get(self, key):
         return None
@@ -897,7 +944,7 @@ class _NullDisk:
 
 def test_cached_zero_ttl_does_not_cache(mocker):
     resolver, _ = make_resolver(
-        mocker, config_values={"cache_ttl_minutes": 0}
+        mocker, config_values={"cache_memory_ttl_minutes": 0}
     )
     cache = {}
     disk = _NullDisk()
@@ -947,9 +994,7 @@ def test_catalog_cache_hit(mocker):
 
 
 def test_resolve_artist_preserves_order(mocker):
-    resolver, client = make_resolver(
-        mocker, config_values={"resolve_concurrency": 4}
-    )
+    resolver, client = make_resolver(mocker)
     resolver._resolve_channel_id = mocker.Mock(
         return_value="UCxyz"
     )
@@ -1277,6 +1322,51 @@ def test_channel_id_disk_cache_persists_across_instances(
     html.assert_called_once()
 
 
+def test_playlist_disk_cache_hit_skips_network(mocker, tmp_path):
+    playlist = {
+        "title": "Playlist",
+        "author": "Artist",
+        "tracks": [
+            {"videoId": "vid00000001", "title": "Song"}
+        ],
+    }
+    first, client = make_resolver(
+        mocker, cache_base_dir=tmp_path
+    )
+    client.get_playlist.return_value = playlist
+    first._resolve_playlist("PLabc", DownloadMode.AUDIO, "mp3")
+
+    second, client2 = make_resolver(
+        mocker, cache_base_dir=tmp_path
+    )
+    second._resolve_playlist("PLabc", DownloadMode.AUDIO, "mp3")
+    client2.get_playlist.assert_not_called()
+
+
+def test_olak_browse_id_cache_hit_skips_network(mocker):
+    resolver, client = make_resolver(mocker)
+    client.get_album_browse_id.return_value = "MPREb_resolved"
+    resolver._resolve_album = mocker.Mock(return_value="GRP")
+    url = "https://music.youtube.com/playlist?list=OLAK5uy_abc"
+    resolver.resolve(url, DownloadMode.AUDIO, "mp3")
+    resolver.resolve(url, DownloadMode.AUDIO, "mp3")
+    client.get_album_browse_id.assert_called_once_with(
+        "OLAK5uy_abc"
+    )
+
+
+def test_enrich_video_cache_hit_skips_network(mocker):
+    resolver, client = make_resolver(mocker)
+    client.get_song.return_value = {
+        "album": {"year": "2021", "name": "Album"}
+    }
+    url = "https://music.youtube.com/watch?v=abc12345678"
+    first = resolver.enrich_video(url)
+    second = resolver.enrich_video(url)
+    assert first == second == {"year": 2021, "album": "Album"}
+    client.get_song.assert_called_once_with("abc12345678")
+
+
 # --- channelId logging symmetry --------------------------------
 
 def test_resolve_channel_id_direct_logs(mocker, caplog):
@@ -1317,3 +1407,263 @@ def test_resolve_channel_id_html_logs(mocker, caplog):
     assert resolver._resolve_channel_id("@handle", "u") == HTML_UC
     assert f"channelId via HTML: @handle -> {HTML_UC}" in caplog.text
     run.assert_not_called()
+
+
+def test_cached_counts_hits_and_misses(mocker, caplog):
+    resolver, _ = make_resolver(mocker)
+    cache = {}
+    disk = _NullDisk()
+    caplog.set_level(
+        "DEBUG", logger="resolvers.ytmusic_resolver"
+    )
+
+    resolver._cached(cache, disk, "k", lambda: 1)
+    resolver._cached(cache, disk, "k", lambda: 2)
+
+    assert resolver.cache_stats() == {
+        "null": {"l1": 1, "l2": 0, "miss": 1}
+    }
+    assert "memory cache hit: null/k" in caplog.text
+    assert "cache miss: null/k" in caplog.text
+
+
+def test_cached_counts_disk_hit(mocker, tmp_path):
+    resolver, _ = make_resolver(
+        mocker, cache_base_dir=tmp_path
+    )
+    disk = DiskCache(tmp_path, "albums")
+    disk.set("k", "v")
+    cache = {}
+
+    assert resolver._cached(
+        cache, disk, "k", lambda: "new"
+    ) == "v"
+    assert resolver._cached(
+        cache, disk, "k", lambda: "new"
+    ) == "v"
+
+    assert resolver.cache_stats() == {
+        "albums": {"l1": 1, "l2": 1, "miss": 0}
+    }
+
+
+def test_cleanup_disk_caches_uses_configured_ttl(
+    mocker, tmp_path
+):
+    albums = DiskCache(
+        tmp_path, "albums", ttl_seconds=30 * 86400
+    )
+    albums.set("old", {"x": 1})
+    albums_path = albums._path("old")
+    payload = json.loads(
+        albums_path.read_text(encoding="utf-8")
+    )
+    payload["ts"] = time.time() - 31 * 86400
+    albums_path.write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    channel = DiskCache(
+        tmp_path, "channel_ids", ttl_seconds=None
+    )
+    channel.set("state", {"u": "UC"})
+    state_path = channel._path("state")
+    payload = json.loads(
+        state_path.read_text(encoding="utf-8")
+    )
+    payload["ts"] = time.time() - 40 * 86400
+    state_path.write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+    make_resolver(mocker, cache_base_dir=tmp_path)
+
+    assert not albums_path.exists()
+    assert state_path.exists()
+
+
+def test_cached_evicts_oldest_l1_entry(mocker, monkeypatch):
+    monkeypatch.setattr(
+        "resolvers.ytmusic_resolver._L1_MAX_ENTRIES", 2
+    )
+    resolver, _ = make_resolver(mocker)
+    cache = {}
+    disk = _NullDisk()
+
+    for key in ("a", "b", "c"):
+        resolver._cached(
+            cache, disk, key, lambda key=key: key
+        )
+
+    assert set(cache) == {"b", "c"}
+
+
+def test_cached_trim_drops_expired_l1_entries(
+    mocker, monkeypatch
+):
+    monkeypatch.setattr(
+        "resolvers.ytmusic_resolver._L1_MAX_ENTRIES", 1
+    )
+    resolver, _ = make_resolver(mocker)
+    cache = {"old": (time.monotonic() - 10_000, "stale")}
+    disk = _NullDisk()
+
+    resolver._cached(cache, disk, "new", lambda: "fresh")
+
+    assert set(cache) == {"new"}
+
+
+def test_disk_ttl_keys_split_playlists_and_songs(mocker):
+    resolver, _ = make_resolver(
+        mocker,
+        config_values={
+            "cache_album_metadata_ttl_days": 30,
+            "cache_playlists_ttl_days": 1,
+            "cache_songs_ttl_days": 7,
+        },
+    )
+    assert resolver._albums_disk.ttl_seconds == 30 * 86400
+    assert resolver._album_ids_disk.ttl_seconds == 30 * 86400
+    assert resolver._playlists_disk.ttl_seconds == 1 * 86400
+    assert resolver._songs_disk.ttl_seconds == 7 * 86400
+    assert resolver._channel_ids_disk.ttl_seconds is None
+
+
+def test_l1_ttl_clamped_to_namespace_ttl(mocker, tmp_path):
+    resolver, _ = make_resolver(
+        mocker, config_values={"cache_memory_ttl_minutes": 120}
+    )
+    cache = {"k": (time.monotonic() - 7000, "stale")}
+    disk = DiskCache(tmp_path, "playlists", ttl_seconds=3600)
+
+    result = resolver._cached(cache, disk, "k", lambda: "fresh")
+
+    assert result == "fresh"
+
+
+def test_disabled_namespace_skips_l1_and_disk(mocker, tmp_path):
+    resolver, _ = make_resolver(mocker)
+    cache = {}
+    disk = DiskCache(tmp_path, "playlists", ttl_seconds=0)
+    calls = {"n": 0}
+
+    def loader():
+        calls["n"] += 1
+        return calls["n"]
+
+    assert resolver._cached(cache, disk, "k", loader) == 1
+    assert resolver._cached(cache, disk, "k", loader) == 2
+    assert cache == {}
+    assert not disk._path("k").exists()
+
+
+def test_memory_ttl_zero_keeps_disk_cache(mocker, tmp_path):
+    resolver, _ = make_resolver(
+        mocker, config_values={"cache_memory_ttl_minutes": 0}
+    )
+    cache = {}
+    disk = DiskCache(tmp_path, "albums", ttl_seconds=3600)
+
+    assert resolver._cached(cache, disk, "k", lambda: "v") == "v"
+    assert resolver._cached(cache, disk, "k", lambda: "new") == "v"
+    assert cache == {}
+    assert resolver.cache_stats()["albums"] == {
+        "l1": 0,
+        "l2": 1,
+        "miss": 1,
+    }
+
+
+# --- batch_get_* release filters -------------------------------
+
+
+def _artist_resolver(mocker, config_values=None):
+    resolver, client = make_resolver(
+        mocker, config_values=config_values
+    )
+    resolver._resolve_channel_id = mocker.Mock(return_value="UCxyz")
+    mocker.patch(
+        "resolvers.ytmusic_resolver.get_artist_catalog",
+        return_value={
+            "albums": {"items": ["MPREb_album"]},
+            "singles": {"items": ["MPREb_ep", "MPREb_single"]},
+        },
+    )
+    types = {
+        "MPREb_album": "Album",
+        "MPREb_ep": "EP",
+        "MPREb_single": "Single",
+    }
+    client.get_album.side_effect = lambda browse_id: make_album(
+        title=browse_id, type=types[browse_id]
+    )
+    return resolver
+
+
+def test_artist_skips_disabled_album_type(mocker):
+    resolver = _artist_resolver(
+        mocker, {"batch_get_albums": False}
+    )
+    groups = resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3"
+    )
+    assert [group.type for group in groups] == [
+        ReleaseType.EP,
+        ReleaseType.SINGLE,
+    ]
+
+
+def test_artist_skips_disabled_ep_and_singles(mocker):
+    resolver = _artist_resolver(
+        mocker,
+        {"batch_get_eps": False, "batch_get_singles": False},
+    )
+    groups = resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3"
+    )
+    assert [group.type for group in groups] == [ReleaseType.ALBUM]
+
+
+def test_artist_keeps_ep_when_only_singles_disabled(mocker):
+    resolver = _artist_resolver(
+        mocker, {"batch_get_singles": False}
+    )
+    groups = resolver._resolve_artist(
+        "@handle", "url", DownloadMode.AUDIO, "mp3"
+    )
+    assert [group.type for group in groups] == [
+        ReleaseType.ALBUM,
+        ReleaseType.EP,
+    ]
+
+
+def test_artist_all_types_disabled_returns_empty(mocker):
+    resolver = _artist_resolver(
+        mocker,
+        {
+            "batch_get_albums": False,
+            "batch_get_eps": False,
+            "batch_get_singles": False,
+        },
+    )
+    assert (
+        resolver._resolve_artist(
+            "@handle", "url", DownloadMode.AUDIO, "mp3"
+        )
+        == []
+    )
+
+
+def test_album_url_ignores_batch_get_flags(mocker):
+    resolver, client = make_resolver(
+        mocker,
+        config_values={
+            "batch_get_albums": False,
+            "batch_get_eps": False,
+            "batch_get_singles": False,
+        },
+    )
+    client.get_album.return_value = make_album(type="Single")
+    group = resolver._resolve_album(
+        "MPREb_x", DownloadMode.AUDIO, "mp3"
+    )
+    assert group.type == ReleaseType.SINGLE

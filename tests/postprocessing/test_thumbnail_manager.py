@@ -62,6 +62,33 @@ def test_fetch_and_cache_raw(manager, mocker):
     assert raw_path.read_bytes() == result
 
 
+def test_download_sends_user_agent(mocker):
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b"png"
+
+    def fake_urlopen(request, timeout=None):
+        captured["request"] = request
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    mocker.patch(f"{MODULE}.urlopen", side_effect=fake_urlopen)
+    assert ThumbnailManager._download(
+        "https://example.com/t.jpg"
+    ) == b"png"
+    request = captured["request"]
+    assert request.get_header("User-agent") == "Riptheca/3.0"
+    assert captured["timeout"] == 15
+
+
 def test_fetch_crop_and_cache(manager, mocker):
     mocker.patch.object(manager, "_download", return_value=make_image())
     mocker.patch(f"{MODULE}.retry_call", side_effect=fake_retry)
@@ -238,15 +265,76 @@ def test_cleanup_cache_evicts_oldest(manager):
     assert new.exists()
 
 
+def test_cleanup_cache_reads_config_limit(tmp_path):
+    manager = ThumbnailManager(
+        FakeConfig({"cache_thumbnail_max_mb": 1}),
+        cache_dir=str(tmp_path / "cache"),
+    )
+    manager.cache_dir.mkdir(parents=True, exist_ok=True)
+    big = manager.cache_dir / "big.png"
+    big.write_bytes(b"x" * 1_100_000)
+
+    manager.cleanup_cache()
+
+    assert not big.exists()
+
+
+def test_cleanup_cache_zero_config_disables_eviction(tmp_path):
+    manager = ThumbnailManager(
+        FakeConfig({"cache_thumbnail_max_mb": 0}),
+        cache_dir=str(tmp_path / "cache"),
+    )
+    manager.cache_dir.mkdir(parents=True, exist_ok=True)
+    big = manager.cache_dir / "big.png"
+    big.write_bytes(b"x" * 1_100_000)
+
+    manager.cleanup_cache()
+
+    assert big.exists()
+
+
 def test_cleanup_cache_skips_unlink_errors(manager, mocker):
     manager.cache_dir.mkdir(parents=True, exist_ok=True)
-    (manager.cache_dir / "a.png").write_bytes(b"x" * 700_000)
+    (manager.cache_dir / "a.png").write_bytes(b"x" * 1_100_000)
     mocker.patch(
         f"{MODULE}.Path.unlink", side_effect=OSError("busy")
     )
 
-    manager.cleanup_cache(max_size_mb=0)
+    manager.cleanup_cache(max_size_mb=1)
     assert (manager.cache_dir / "a.png").exists()
+
+
+def test_cache_hit_refreshes_mtime(manager, mocker):
+    url = "https://example.com/hit.jpg"
+    raw_path = manager._cache_path(url, False)
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(make_image())
+    os.utime(raw_path, (1000, 1000))
+    mocker.patch.object(
+        manager,
+        "_download",
+        side_effect=AssertionError("network"),
+    )
+
+    result = manager.get_or_fetch(url)
+
+    assert result is not None
+    assert raw_path.stat().st_mtime > 1000
+
+
+def test_cleanup_cache_evicts_by_mtime_not_atime(manager):
+    manager.cache_dir.mkdir(parents=True, exist_ok=True)
+    recent = manager.cache_dir / "recent.png"
+    stale = manager.cache_dir / "stale.png"
+    recent.write_bytes(b"x" * 700_000)
+    stale.write_bytes(b"x" * 700_000)
+    os.utime(recent, (500, 2000))
+    os.utime(stale, (9000, 1000))
+
+    manager.cleanup_cache(max_size_mb=1)
+
+    assert recent.exists()
+    assert not stale.exists()
 
 
 def test_convert_to_png_error(manager):

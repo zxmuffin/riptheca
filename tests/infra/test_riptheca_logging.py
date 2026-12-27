@@ -48,6 +48,19 @@ def test_second_call_does_not_duplicate_handler(tmp_path):
     assert len(handlers) == 1
 
 
+def test_second_call_relative_path_does_not_duplicate_handler(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    setup_logging("logs")
+    setup_logging("logs")
+    handlers = [
+        handler
+        for handler in logging.getLogger().handlers
+        if isinstance(handler, RotatingFileHandler)
+        and Path(handler.baseFilename).name == APP_LOG_NAME
+    ]
+    assert len(handlers) == 1
+
+
 def test_returns_path(tmp_path):
     assert isinstance(setup_logging(tmp_path), Path)
 

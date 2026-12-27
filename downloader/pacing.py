@@ -14,12 +14,6 @@ from infra.atomic import write_bytes_atomic
 
 logger = logging.getLogger(__name__)
 
-# Cooldown ladder: 20, 40, 60 minutes; reset by a successful download.
-COOLDOWN_LADDER = (1200.0, 2400.0, 3600.0)
-
-# Burst allowed by a fresh bucket: ten minutes of the hourly budget.
-_BURST_DIVISOR = 6.0
-
 
 class RateLimitError(RuntimeError):
     """YouTube announced an account rate limit; retrying will not help."""
@@ -44,7 +38,10 @@ class PacingBudget:
         # One-shot manual probe: allows a single start while blocked.
         self._probe_ready = False
 
-    def set_budget(self, downloads_per_hour: int) -> None:
+    def set_budget(
+        self, downloads_per_hour: int, burst_minutes: float = 10.0
+    ) -> None:
+        """Set the hourly rate and the burst as minutes of that budget."""
         with self._lock:
             if downloads_per_hour <= 0:
                 self._rate_per_second = 0.0
@@ -53,7 +50,7 @@ class PacingBudget:
             else:
                 self._rate_per_second = downloads_per_hour / 3600.0
                 self._capacity = max(
-                    1.0, downloads_per_hour / _BURST_DIVISOR
+                    1.0, downloads_per_hour * burst_minutes / 60.0
                 )
                 self._tokens = self._capacity
             self._last_refill = time.monotonic()
@@ -100,6 +97,13 @@ class PacingBudget:
         with self._lock:
             self._tokens = 0.0
             self._last_refill = time.monotonic()
+            deadline = time.time() + cooldown_seconds
+            self._block_until = max(self._block_until, deadline)
+            return self._block_until
+
+    def soft_block(self, cooldown_seconds: float) -> float:
+        """Block new starts for a short period without draining tokens."""
+        with self._lock:
             deadline = time.time() + cooldown_seconds
             self._block_until = max(self._block_until, deadline)
             return self._block_until

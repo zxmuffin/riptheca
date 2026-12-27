@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from server.session_state import SessionStore
 
 
@@ -89,6 +91,15 @@ def test_corrupt_plan_is_quarantined(tmp_path):
     path.write_text("{bad", encoding="utf-8")
     assert _store(tmp_path).load() == []
     assert (tmp_path / "session_state.json.corrupt").exists()
+
+
+def test_unreadable_plan_is_not_quarantined(tmp_path, mocker):
+    path = tmp_path / "session_state.json"
+    path.write_text("{}", encoding="utf-8")
+    mocker.patch.object(Path, "read_text", side_effect=OSError("locked"))
+    assert _store(tmp_path).load() == []
+    assert path.exists()
+    assert not (tmp_path / "session_state.json.corrupt").exists()
 
 
 def test_no_path_is_noop():

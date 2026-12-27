@@ -679,12 +679,9 @@ def test_atomic_replace_raises_after_attempts(tmp_path, mocker):
 
 
 # -- _download_with_retry -------------------------------------------
-def test_download_with_retry_retries_transient(tmp_path, monkeypatch):
-    config = _StubConfig(
-        download_retry_attempts=3,
-        download_retry_sleep_seconds=0,
-    )
-    u = _make_updater(tmp_path, config=config)
+def test_download_with_retry_retries_transient(tmp_path, monkeypatch, mocker):
+    mocker.patch("infra.retry.time.sleep")
+    u = _make_updater(tmp_path, config=_StubConfig())
     calls = []
 
     def _flaky(url, dest, label):
@@ -698,11 +695,7 @@ def test_download_with_retry_retries_transient(tmp_path, monkeypatch):
 
 
 def test_download_with_retry_no_retry_on_404(tmp_path, monkeypatch):
-    config = _StubConfig(
-        download_retry_attempts=3,
-        download_retry_sleep_seconds=0,
-    )
-    u = _make_updater(tmp_path, config=config)
+    u = _make_updater(tmp_path, config=_StubConfig())
     calls = []
 
     def _always_404(url, dest, label):
@@ -846,6 +839,7 @@ def test_install_ffmpeg_falls_back_to_next_source(
 
     monkeypatch.setattr(u, "_download_with_retry", _flaky)
     monkeypatch.setattr(u, "_ffmpeg_sources", _two_sources)
+    monkeypatch.setattr(u, "_validate_ffmpeg_binary", lambda exe: True)
     u._install_ffmpeg()
     assert calls == ["http://primary", "http://mirror"]
     assert (u.bin_dir / "ffmpeg.bin").exists()
@@ -937,3 +931,147 @@ def test_ensure_components_failure_prints_manual_hint(
     assert "Place ffmpeg.bin, ffprobe.bin into" in out
     assert "manually" in out
     assert "ffmpeg+ffprobe" in u.last_failure_message
+
+
+# -- B4: component install hardening --------------------------------
+def test_cleanup_stale_staging_removes_tmp_exe(tmp_path):
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    stale = u.bin_dir / ".node.exe.deadbeef.tmp.exe"
+    stale.write_bytes(b"x")
+    u._cleanup_stale_staging()
+    assert not stale.exists()
+
+
+def test_validate_node_returncode(monkeypatch):
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *a, **k: type("R", (), {"returncode": 0})(),
+    )
+    assert Updater._validate_node(Path("node.exe")) is True
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *a, **k: type("R", (), {"returncode": 1})(),
+    )
+    assert Updater._validate_node(Path("node.exe")) is False
+
+
+def test_validate_ffmpeg_binary_exception(monkeypatch):
+    def _raise(*a, **k):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(updater.subprocess, "run", _raise)
+    assert Updater._validate_ffmpeg_binary(Path("ffmpeg.exe")) is False
+
+
+def test_install_node_verifies_checksum_and_replaces_atomically(
+    tmp_path, monkeypatch
+):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    payload = _ffmpeg_zip_bytes(["node-v22.11.0-win-x64/node.exe"])
+    expected = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        updater,
+        "urlopen",
+        lambda req, timeout=None: _FakeResponse(
+            b'[{"version": "v22.11.0", "lts": "Jod"}]'
+        ),
+    )
+    monkeypatch.setattr(
+        u, "_fetch_node_sums_retry", lambda lts, asset: expected
+    )
+    monkeypatch.setattr(
+        u,
+        "_download_with_retry",
+        lambda url, dest, label: Path(dest).write_bytes(payload),
+    )
+    monkeypatch.setattr(u, "_validate_node", lambda exe: True)
+    replaced = []
+    real_replace = updater.os.replace
+
+    def _rec(src, dst):
+        replaced.append((str(src), str(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(updater.os, "replace", _rec)
+    u._install_node()
+    assert (u.bin_dir / "node.bin").read_bytes() == b"MZ"
+    assert replaced and replaced[-1][1].endswith("node.bin")
+    assert not list(u.bin_dir.glob(".*.tmp.exe"))
+
+
+def test_install_node_rejects_checksum_mismatch(tmp_path, monkeypatch):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    payload = _ffmpeg_zip_bytes(["node-v22.11.0-win-x64/node.exe"])
+    monkeypatch.setattr(
+        updater,
+        "urlopen",
+        lambda req, timeout=None: _FakeResponse(
+            b'[{"version": "v22.11.0", "lts": "Jod"}]'
+        ),
+    )
+    monkeypatch.setattr(
+        u, "_fetch_node_sums_retry", lambda lts, asset: "0" * 64
+    )
+    monkeypatch.setattr(
+        u,
+        "_download_with_retry",
+        lambda url, dest, label: Path(dest).write_bytes(payload),
+    )
+    with pytest.raises(RuntimeError, match="Checksum mismatch"):
+        u._install_node()
+    assert not (u.bin_dir / "node.bin").exists()
+
+
+def test_install_node_rejects_invalid_binary(tmp_path, monkeypatch):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    payload = _ffmpeg_zip_bytes(["node-v22.11.0-win-x64/node.exe"])
+    expected = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        updater,
+        "urlopen",
+        lambda req, timeout=None: _FakeResponse(
+            b'[{"version": "v22.11.0", "lts": "Jod"}]'
+        ),
+    )
+    monkeypatch.setattr(
+        u, "_fetch_node_sums_retry", lambda lts, asset: expected
+    )
+    monkeypatch.setattr(
+        u,
+        "_download_with_retry",
+        lambda url, dest, label: Path(dest).write_bytes(payload),
+    )
+    monkeypatch.setattr(u, "_validate_node", lambda exe: False)
+    with pytest.raises(RuntimeError, match="failed validation"):
+        u._install_node()
+    assert not (u.bin_dir / "node.bin").exists()
+    assert not list(u.bin_dir.glob(".*.tmp.exe"))
+
+
+def test_extract_ffmpeg_zip_rejects_invalid_binary(tmp_path, monkeypatch):
+    _patch_binary_names(monkeypatch)
+    u = _make_updater(tmp_path)
+    u.bin_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = u.bin_dir / "_bad.zip"
+    zip_path.write_bytes(
+        _ffmpeg_zip_bytes(
+            ["ffmpeg-9.1/bin/ffmpeg.bin", "ffmpeg-9.1/bin/ffprobe.bin"]
+        )
+    )
+    monkeypatch.setattr(u, "_validate_ffmpeg_binary", lambda exe: False)
+    with pytest.raises(RuntimeError, match="failed validation"):
+        u._extract_ffmpeg_zip(zip_path)
+    assert not (u.bin_dir / "ffmpeg.bin").exists()
+    assert not list(u.bin_dir.glob(".*.tmp.exe"))

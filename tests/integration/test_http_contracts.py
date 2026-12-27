@@ -56,13 +56,19 @@ def test_unknown_task_returns_404(pipeline):
 def test_cors_headers(pipeline):
     client = pipeline["client"]
     allowed = client.options(
-        "/download", headers={"Origin": "https://music.youtube.com"}
+        "/download", headers={"Origin": "chrome-extension://abc"}
     )
     assert allowed.status_code == 200
     assert (
         allowed.headers.get("Access-Control-Allow-Origin")
-        == "https://music.youtube.com"
+        == "chrome-extension://abc"
     )
+
+    page_origin = client.options(
+        "/download", headers={"Origin": "https://music.youtube.com"}
+    )
+    assert page_origin.status_code == 200
+    assert "Access-Control-Allow-Origin" not in page_origin.headers
 
     null_origin = client.options("/download", headers={"Origin": "null"})
     assert null_origin.status_code == 200

@@ -10,16 +10,48 @@ from pathlib import Path
 from typing import Any, Dict
 
 from core.interfaces import IConfig
+from infra.atomic import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
 HARD_MAX_CONCURRENT_DOWNLOADS = 16
 
+# Output containers Sorter and --remux-video actually support.
+_VALID_REMUX = frozenset({"mkv", "mp4", "webm"})
+
 DEFAULTS: Dict[str, Any] = {
-    # strings
+    # Paths and layout
+    # artist page: release types fetched by the batch_get_* keys
+    "batch_get_albums": True,
+    "batch_get_eps": True,
+    "batch_get_singles": True,
     "download_folder": "~/Downloads",
-    "video_remux": "mkv",
     "overwrite": "continue",
+    "overwrite_broken": True,
+    "separate_formats": True,
+    # artist page: keep the Albums/EPs/Singles subfolder (false — flat)
+    "separate_release_types": True,
+    # Video
+    "video_remux": "mkv",
+    # Names and metadata
+    # "The Toasters" -> "Toasters, The" in the artist folder only
+    "folder_article_to_end": False,
+    "general_embed_metadata": True,
+    # read by Sorter.resolve (NFKC fold of on-disk names)
+    "general_force_unicode": True,
+    "general_sanitize_names": True,
+    "music_clean_titles": True,
+    "music_embed_featured_artists": False,
+    # artist sort tags: TSOP/TSO2 (mp3), ARTISTSORT/ALBUMARTISTSORT (opus)
+    "music_embed_sort_tags": False,
+    "music_embed_thumbnail_mp3": True,
+    "music_embed_thumbnail_opus": False,
+    "video_date_prefix_playlist": True,
+    "video_date_prefix_standalone": False,
+    "video_embed_chapters": True,
+    "video_to_audio_crop_thumbnail": True,
+    # YouTube access
+    "geo_bypass": True,
     "ytdlp_cookies_source": "",
     "ytdlp_cookies_browser": "",
     "ytdlp_cookies_file": "",
@@ -27,152 +59,169 @@ DEFAULTS: Dict[str, Any] = {
     # and visionos is dropped as soon as cookies are on; "default"
     # exposes DASH audio (format 251 webm/opus).
     "youtube_client": "default",
-    "youtube_audio_client": "default",
     "youtube_video_client": "default",
+    "youtube_audio_client": "default",
     "ytmusic_auth": "none",
     "ytmusic_auth_file": "",
-    "ytdlp_last_check": "",
-    # booleans
-    "extend_config": False,
-    "separate_formats": True,
-    "filenames_sanitize": True,
-    "filenames_include_release_date": False,
-    # "The Toasters" -> "Toasters, The" in the artist folder only
-    "filenames_article_to_end": False,
-    "embed_metadata": True,
-    "embed_featured_artists": False,
-    # artist sort tags: TSOP/TSO2 (mp3), ARTISTSORT/ALBUMARTISTSORT (opus)
-    "embed_sort_tags": False,
-    "embed_thumbnail_mp3": True,
-    "embed_thumbnail_opus": False,
-    "embed_chapters": True,
-    "cache_thumbnail": True,
-    "crop_thumbnail": True,
-    "filenames_clean_music_titles": True,
-    "geo_bypass": True,
-    "debug": False,
-    "console_quick_edit": False,
-    "ytdlp_check_for_updates": True,
-    "clean_logs_on_start": True,
-    "retry_failed_pass": True,
-    # read by Sorter.resolve (NFKC fold of on-disk names)
-    "filenames_force_unicode": True,
-    # integers
-    "min_sleep_interval": 1,
-    "max_sleep_interval": 5,
-    "album_sleep_interval": 3,
-    "extractor_retries": 2,
-    "fragment_budget": 36,
-    "max_fragments_per_file": 8,
-    "max_concurrent_downloads": 12,
     # read by YTDLPDownloader._downloads_per_hour (0 = off)
     "max_downloads_per_hour": 1250,
-    # read by RipthecaServer._resolve_pool_size (resolve lane)
-    "max_concurrent_resolves": 2,
-    # releases downloaded in one gate pass (server/task_runner.py)
-    "group_window": 2,
-    "download_stall_timeout": 120,
-    "resolve_timeout": 120,
+    # burst of the hourly budget in minutes (ADR 0017)
+    "download_burst_minutes": 10,
+    # Speed and concurrency
+    "fragment_budget": 36,
+    "max_concurrent_downloads": 12,
+    "max_fragments_per_file": 8,
     "playlist_max_tracks": 50,
-    "resolve_concurrency": 4,
-    "cache_ttl_minutes": 60,
-    "cache_catalog_ttl_hours": 24,
-    "cache_albums_ttl_days": 7,
+    # releases submitted per gate pass (ADR 0017)
+    "release_group_window": 2,
+    # Pauses and retries
+    "resolve_timeout": 120,
     "ytmusic_http_timeout": 10,
-    "retry_403_attempts": 1,
-    "retry_failed_attempts": 0,
-    "download_retry_attempts": 3,
-    "component_checksum_timeout": 30,
+    "download_stall_timeout": 120,
+    # read by YTDLPDownloader._retry_attempts (extra retries per job)
+    "job_retries": 1,
+    # read by YTDLPDownloader._retry_sleep_seconds (pause between job retries)
+    "job_retry_sleep_seconds": 8,
+    # read by YTDLPDownloader._common_args (--retry-sleep)
+    "ytdlp_retry_sleep_seconds": 5,
+    # read by RipthecaServer._retry_failed_attempts (end-of-batch passes)
+    "batch_retry_passes": 0,
+    "min_sleep_interval": 1,
+    "max_sleep_interval": 5,
+    "sleep_requests": 0.5,
+    "album_sleep_interval": 3,
+    # audio profile until a 403/429/bot escalates to the trio above
+    "audio_sleep_requests": 0.5,
+    "audio_min_sleep_interval": 1,
+    "audio_max_sleep_interval": 2,
+    # cooldown ladders, comma-separated minutes
+    "rate_limit_cooldown_minutes": "20,40,60",
+    "bot_cooldown_minutes": "1,5,15",
+    # yt-dlp retry counts (--retries/--fragment-retries/--extractor-retries)
+    "ytdlp_retries": 3,
+    "ytdlp_fragment_retries": 3,
+    "ytdlp_extractor_retries": 2,
+    # Cache and catalog
+    "cache_memory_ttl_minutes": 60,
+    "cache_resolve_ttl_minutes": 10,
+    "cache_catalog_ttl_hours": 24,
+    "cache_album_metadata_ttl_days": 30,
+    "cache_playlists_ttl_days": 1,
+    "cache_songs_ttl_days": 30,
     # read by get_artist_catalog (continuation-loop gate)
     "catalog_max_pages": 20,
+    "cache_thumbnail": True,
+    "cache_thumbnail_max_mb": 200,
+    # Updates and components
+    "ytdlp_check_for_updates": True,
+    "ytdlp_last_check": "",
     # read by Updater._recently_checked
     "update_interval_hours": 24,
-    # read by RipthecaServer.__init__
-    "task_ttl_minutes": 60,
-    # read by YTDLPDownloader._common_args (--retry-sleep)
-    "retry_sleep": 5,
-    # floats
-    "sleep_requests": 0.5,
-    "retry_403_sleep_seconds": 8.0,
-    "download_retry_sleep_seconds": 2.0,
+    # Logs and console
+    "clean_logs_on_start": True,
+    "console_quick_edit": False,
+    "extend_config": False,
+    "debug": False,
 }
 
 # ``DEFAULTS`` keeps values and types; ``SCHEMA`` keeps the section order
 # used when generating files; ``EXTENDED_KEYS`` marks keys that live in
 # ``config_extended.cfg`` behind ``extend_config``.
 SCHEMA: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Paths and layout", ("download_folder", "separate_formats", "overwrite")),
+    (
+        "Paths and layout",
+        (
+            "batch_get_albums",
+            "batch_get_eps",
+            "batch_get_singles",
+            "download_folder",
+            "overwrite",
+            "overwrite_broken",
+            "separate_formats",
+            "separate_release_types",
+        ),
+    ),
     ("Video", ("video_remux",)),
     (
         "Names and metadata",
         (
-            "filenames_include_release_date",
-            "filenames_clean_music_titles",
-            "filenames_sanitize",
-            "filenames_force_unicode",
-            "filenames_article_to_end",
-            "embed_metadata",
-            "embed_featured_artists",
-            "embed_sort_tags",
-            "embed_thumbnail_mp3",
-            "embed_thumbnail_opus",
-            "embed_chapters",
-            "crop_thumbnail",
-            "cache_thumbnail",
+            "folder_article_to_end",
+            "general_embed_metadata",
+            "general_force_unicode",
+            "general_sanitize_names",
+            "music_clean_titles",
+            "music_embed_featured_artists",
+            "music_embed_sort_tags",
+            "music_embed_thumbnail_mp3",
+            "music_embed_thumbnail_opus",
+            "video_date_prefix_playlist",
+            "video_date_prefix_standalone",
+            "video_embed_chapters",
+            "video_to_audio_crop_thumbnail",
         ),
     ),
     (
         "YouTube access",
         (
+            "geo_bypass",
             "ytdlp_cookies_source",
             "ytdlp_cookies_browser",
             "ytdlp_cookies_file",
             "youtube_client",
-            "youtube_audio_client",
             "youtube_video_client",
-            "geo_bypass",
+            "youtube_audio_client",
             "ytmusic_auth",
             "ytmusic_auth_file",
             "max_downloads_per_hour",
+            "download_burst_minutes",
         ),
     ),
     (
         "Speed and concurrency",
         (
-            "max_concurrent_downloads",
             "fragment_budget",
+            "max_concurrent_downloads",
             "max_fragments_per_file",
             "playlist_max_tracks",
-            "resolve_concurrency",
-            "max_concurrent_resolves",
-            "group_window",
+            "release_group_window",
         ),
     ),
     (
         "Pauses and retries",
         (
+            "resolve_timeout",
+            "ytmusic_http_timeout",
             "download_stall_timeout",
-            "sleep_requests",
+            "job_retries",
+            "job_retry_sleep_seconds",
+            "ytdlp_retry_sleep_seconds",
+            "batch_retry_passes",
             "min_sleep_interval",
             "max_sleep_interval",
+            "sleep_requests",
             "album_sleep_interval",
-            "retry_403_attempts",
-            "retry_403_sleep_seconds",
-            "retry_failed_pass",
-            "retry_failed_attempts",
-            "extractor_retries",
-            "retry_sleep",
-            "resolve_timeout",
+            "audio_sleep_requests",
+            "audio_min_sleep_interval",
+            "audio_max_sleep_interval",
+            "rate_limit_cooldown_minutes",
+            "bot_cooldown_minutes",
+            "ytdlp_retries",
+            "ytdlp_fragment_retries",
+            "ytdlp_extractor_retries",
         ),
     ),
     (
         "Cache and catalog",
         (
-            "cache_ttl_minutes",
+            "cache_memory_ttl_minutes",
+            "cache_resolve_ttl_minutes",
             "cache_catalog_ttl_hours",
-            "cache_albums_ttl_days",
-            "ytmusic_http_timeout",
+            "cache_album_metadata_ttl_days",
+            "cache_playlists_ttl_days",
+            "cache_songs_ttl_days",
             "catalog_max_pages",
+            "cache_thumbnail",
+            "cache_thumbnail_max_mb",
         ),
     ),
     (
@@ -181,56 +230,57 @@ SCHEMA: tuple[tuple[str, tuple[str, ...]], ...] = (
             "ytdlp_check_for_updates",
             "ytdlp_last_check",
             "update_interval_hours",
-            "download_retry_attempts",
-            "download_retry_sleep_seconds",
-            "component_checksum_timeout",
         ),
     ),
     (
         "Logs and console",
         (
+            "clean_logs_on_start",
+            "console_quick_edit",
             "extend_config",
             "debug",
-            "console_quick_edit",
-            "clean_logs_on_start",
         ),
     ),
-    ("Service state", ("task_ttl_minutes",)),
 )
 
 EXTENDED_KEYS: frozenset[str] = frozenset(
     {
+        "album_sleep_interval",
+        "audio_max_sleep_interval",
+        "audio_min_sleep_interval",
+        "audio_sleep_requests",
+        "batch_retry_passes",
+        "bot_cooldown_minutes",
+        "cache_album_metadata_ttl_days",
+        "cache_catalog_ttl_hours",
+        "cache_memory_ttl_minutes",
+        "cache_playlists_ttl_days",
+        "cache_resolve_ttl_minutes",
+        "cache_songs_ttl_days",
         "cache_thumbnail",
+        "cache_thumbnail_max_mb",
+        "catalog_max_pages",
+        "clean_logs_on_start",
+        "console_quick_edit",
+        "download_burst_minutes",
+        "download_stall_timeout",
         "geo_bypass",
+        "job_retries",
+        "job_retry_sleep_seconds",
+        "max_sleep_interval",
+        "min_sleep_interval",
+        "rate_limit_cooldown_minutes",
+        "release_group_window",
+        "resolve_timeout",
+        "sleep_requests",
+        "update_interval_hours",
+        "ytdlp_extractor_retries",
+        "ytdlp_fragment_retries",
+        "ytdlp_retries",
+        "ytdlp_retry_sleep_seconds",
         "ytmusic_auth",
         "ytmusic_auth_file",
-        "resolve_concurrency",
-        "max_concurrent_resolves",
-        "group_window",
-        "download_stall_timeout",
-        "sleep_requests",
-        "min_sleep_interval",
-        "max_sleep_interval",
-        "album_sleep_interval",
-        "retry_403_attempts",
-        "retry_403_sleep_seconds",
-        "retry_failed_pass",
-        "retry_failed_attempts",
-        "extractor_retries",
-        "retry_sleep",
-        "resolve_timeout",
-        "cache_ttl_minutes",
-        "cache_catalog_ttl_hours",
-        "cache_albums_ttl_days",
         "ytmusic_http_timeout",
-        "catalog_max_pages",
-        "update_interval_hours",
-        "download_retry_attempts",
-        "download_retry_sleep_seconds",
-        "component_checksum_timeout",
-        "console_quick_edit",
-        "clean_logs_on_start",
-        "task_ttl_minutes",
     }
 )
 
@@ -240,12 +290,6 @@ VISIBLE_KEYS: tuple[str, ...] = tuple(
     for key in keys
     if key not in EXTENDED_KEYS
 )
-
-_LEGACY_KEYS = {
-    "cookies_source": "ytdlp_cookies_source",
-    "cookies_browser": "ytdlp_cookies_browser",
-    "cookies_file": "ytdlp_cookies_file",
-}
 
 
 def _safe_int(raw: Any, default: int) -> int:
@@ -314,6 +358,46 @@ def read_float(
     return value
 
 
+_MAX_LADDER_RUNGS = 4
+
+
+def _parse_minute_list(raw: Any, maximum_rungs: int) -> tuple[float, ...]:
+    """Parse ``"20,40,60"`` minutes into seconds; () on garbage."""
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts or len(parts) > maximum_rungs:
+        return ()
+    seconds: list[float] = []
+    for part in parts:
+        try:
+            minutes = float(part)
+        except ValueError:
+            return ()
+        if minutes <= 0:
+            return ()
+        seconds.append(minutes * 60.0)
+    return tuple(seconds)
+
+
+def read_minute_list(
+    config: IConfig | None,
+    key: str,
+    *,
+    maximum_rungs: int = _MAX_LADDER_RUNGS,
+) -> tuple[float, ...]:
+    """Read a comma-separated minute ladder, returned as seconds.
+
+    An unparsable value (or more than *maximum_rungs* rungs) falls
+    back to the DEFAULTS entry of *key*, so a typo degrades to the
+    shipped ladder instead of raising.
+    """
+    default_raw = str(DEFAULTS[key])
+    raw = default_raw if config is None else config.get(key, default_raw)
+    parsed = _parse_minute_list(raw, maximum_rungs)
+    if parsed:
+        return parsed
+    return _parse_minute_list(default_raw, maximum_rungs)
+
+
 class ConfigManager(IConfig):
     """File-backed configuration store with typed coercion."""
 
@@ -325,6 +409,9 @@ class ConfigManager(IConfig):
         self._path = Path(path) if path is not None else Path("config.cfg")
         self._ext_path = self._path.with_name("config_extended.cfg")
         self._data: Dict[str, Any] = dict(DEFAULTS)
+        # Session-only overrides (F4/F5 pacing profiles): read by get(),
+        # ignored by _save() and never persisted.
+        self._session_overrides: Dict[str, Any] = {}
         self._validation_issues: list[str] = []
         self._lock = threading.RLock()
         self._load()
@@ -336,7 +423,27 @@ class ConfigManager(IConfig):
                 self._data[key] = self._coerce(key, value)
 
     def get(self, key: str, default: Any = None) -> Any:
+        if key in self._session_overrides:
+            return self._session_overrides[key]
         return self._data.get(key, default)
+
+    def set_session_overrides(self, overrides: Dict[str, Any]) -> None:
+        """Apply in-memory overrides that never reach the files.
+
+        Used by the session pacing profiles (F4/F5): a restart drops
+        them and the values on disk apply again.
+        """
+        with self._lock:
+            self._session_overrides = {
+                key: self._coerce(key, value)
+                for key, value in overrides.items()
+                if key in DEFAULTS
+            }
+
+    def clear_session_overrides(self) -> None:
+        """Drop every session override; the file values apply again."""
+        with self._lock:
+            self._session_overrides = {}
 
     def set(
         self, key: str, value: Any, *, save: bool = True
@@ -360,7 +467,7 @@ class ConfigManager(IConfig):
     def _load(self) -> None:
         existed = self._path.is_file()
         seen: set[str] = set()
-        raw_values: Dict[str, str] = {}
+        unknown: set[str] = set()
         if existed:
             try:
                 content = self._path.read_text(encoding="utf-8")
@@ -372,8 +479,8 @@ class ConfigManager(IConfig):
                     continue
                 key, value = line.split("=", 1)
                 key, value = key.strip(), value.strip()
-                raw_values[key] = value
                 if key not in DEFAULTS:
+                    unknown.add(key)
                     continue
                 seen.add(key)
                 try:
@@ -382,47 +489,39 @@ class ConfigManager(IConfig):
                     logger.warning(
                         "Invalid value for %r: %r; keeping default", key, value
                     )
-                    default = DEFAULTS[key]
                     self._validation_issues.append(
-                        f"config.cfg: invalid '{key}' value {value!r}; "
-                        f"using default {default!r}"
+                        f"config.cfg: invalid value {key}={value} — "
+                        f"default {DEFAULTS[key]!r} will be used instead"
                     )
-        changed = self._migrate_legacy(raw_values)
-        if "theme" in raw_values:
-            logger.warning(
-                "Config key 'theme' is deprecated; multi-theme support removed"
+        for key in sorted(unknown):
+            logger.warning("Ignoring unknown config key in config.cfg: %r", key)
+            self._validation_issues.append(
+                f"config.cfg: unknown key {key!r} — ignored"
             )
+        changed = self._reset_unsupported_auth() or bool(unknown)
         if any(key not in seen for key in VISIBLE_KEYS):
             changed = True
-        self._load_extended(seen)
-        self._validate_semantics()
+        main_keys = set(seen)
+        self._load_extended(main_keys)
+        if self._validate_semantics():
+            changed = True
         if changed or not existed:
             self._save()
 
-    def _migrate_legacy(self, raw_values: Dict[str, str]) -> bool:
-        changed = False
-        for old_key, new_key in _LEGACY_KEYS.items():
-            if old_key not in raw_values:
-                continue
-            try:
-                self._data[new_key] = self._coerce(new_key, raw_values[old_key])
-            except ValueError:
-                logger.warning("Discarding invalid legacy key %r", old_key)
-            logger.warning(
-                "Config key %r is deprecated; migrated to %r", old_key, new_key
-            )
-            changed = True
-        if self._data.get("ytmusic_auth") == "browser":
-            self._data["ytmusic_auth"] = "none"
-            logger.warning("ytmusic_auth 'browser' is unsupported; reset to 'none'")
-            self._validation_issues.append(
-                "config.cfg: ytmusic_auth='browser' unsupported; "
-                "reset to 'none'"
-            )
-            changed = True
-        return changed
+    def _reset_unsupported_auth(self) -> bool:
+        """Reset ``ytmusic_auth=browser`` to ``none``; True when reset."""
+        if self._data.get("ytmusic_auth") != "browser":
+            return False
+        self._data["ytmusic_auth"] = "none"
+        logger.warning("ytmusic_auth 'browser' is unsupported; reset to 'none'")
+        self._validation_issues.append(
+            "config.cfg: ytmusic_auth='browser' unsupported; "
+            "reset to 'none'"
+        )
+        return True
 
-    def _validate_semantics(self) -> None:
+    def _validate_semantics(self) -> bool:
+        normalized = False
         source = str(self._data.get("ytdlp_cookies_source", ""))
         if source == "browser":
             if not str(self._data.get("ytdlp_cookies_browser", "")).strip():
@@ -449,9 +548,20 @@ class ConfigManager(IConfig):
         }:
             fallback = DEFAULTS["overwrite"]
             self._data["overwrite"] = fallback
+            normalized = True
             self._validation_issues.append(
-                f"config.cfg: invalid overwrite={overwrite!r}; "
-                f"using {fallback!r}"
+                f"config.cfg: invalid value overwrite={overwrite} — "
+                f"default {fallback!r} will be used instead"
+            )
+        remux_raw = str(self._data.get("video_remux", ""))
+        if remux_raw.strip().lower().lstrip(".") not in _VALID_REMUX:
+            fallback = DEFAULTS["video_remux"]
+            self._data["video_remux"] = fallback
+            normalized = True
+            self._validation_issues.append(
+                f"config.cfg: invalid value video_remux={remux_raw} — "
+                f"expected one of mkv, mp4, webm; default {fallback!r} "
+                f"will be used instead"
             )
         stall_raw = self._data.get("download_stall_timeout", 120)
         try:
@@ -514,6 +624,36 @@ class ConfigManager(IConfig):
                 "config.cfg: youtube_*_client contains 'visionos'; it "
                 "is skipped whenever cookies are used — use 'default'"
             )
+        for ladder_key in (
+            "rate_limit_cooldown_minutes",
+            "bot_cooldown_minutes",
+        ):
+            raw_ladder = str(self._data.get(ladder_key, ""))
+            if not _parse_minute_list(raw_ladder, _MAX_LADDER_RUNGS):
+                self._validation_issues.append(
+                    f"config.cfg: invalid {ladder_key}={raw_ladder!r}; "
+                    f"expected 1-{_MAX_LADDER_RUNGS} comma-separated "
+                    f"positive minutes; default will be used"
+                )
+        audio_low = _safe_int(
+            self._data.get("audio_min_sleep_interval"), 1
+        )
+        audio_high = _safe_int(
+            self._data.get("audio_max_sleep_interval"), 2
+        )
+        if audio_high < audio_low:
+            self._validation_issues.append(
+                f"config.cfg: audio_max_sleep_interval={audio_high} is "
+                f"below audio_min_sleep_interval={audio_low}; the max "
+                f"will be raised to the min"
+            )
+        window = _safe_int(self._data.get("release_group_window"), 2)
+        if window < 1:
+            self._validation_issues.append(
+                f"config.cfg: invalid release_group_window={window}; "
+                f"must be >= 1"
+            )
+        return normalized
 
     def _save(self) -> None:
         with self._lock:
@@ -545,7 +685,7 @@ class ConfigManager(IConfig):
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(content)
-            os.replace(tmp_name, path)
+            replace_with_retry(tmp_name, path)
         except OSError:
             Path(tmp_name).unlink(missing_ok=True)
             raise
@@ -574,6 +714,7 @@ class ConfigManager(IConfig):
         except OSError:
             content = ""
         applied = 0
+        dropped = False
         for raw in content.splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -600,17 +741,23 @@ class ConfigManager(IConfig):
                         self._ext_path.name,
                         key,
                     )
+                    self._validation_issues.append(
+                        f"{self._ext_path.name}: unknown key {key!r} — ignored"
+                    )
+                    dropped = True  # rewrite the file without the stale line
                 continue
             try:
                 self._data[key] = self._coerce(key, value)
             except ValueError:
                 self._validation_issues.append(
-                    f"{self._ext_path.name}: invalid '{key}' value "
-                    f"{value!r}; using default {DEFAULTS[key]!r}"
+                    f"{self._ext_path.name}: invalid value {key}={value} — "
+                    f"default {DEFAULTS[key]!r} will be used instead"
                 )
                 continue
             applied += 1
         logger.info("extended config: active, %d overrides", applied)
+        if dropped:
+            self._write_file(self._ext_path, tuple(EXTENDED_KEYS))
 
     @staticmethod
     def _coerce(key: str, value: Any) -> Any:

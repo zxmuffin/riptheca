@@ -67,6 +67,59 @@ def test_ep_layout(tmp_path, base_config):
     assert resolved.output_dir == str(tmp_path / "Artist" / "EPs" / "2019 - Short")
 
 
+def test_release_types_merge_into_artist_folder(tmp_path):
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "separate_formats": False,
+            "separate_release_types": False,
+        }
+    )
+    sorter = Sorter(config)
+    job = make_job(
+        release_type=ReleaseType.ALBUM,
+        album="Album",
+        year=2021,
+        track_number=3,
+    )
+    resolved = sorter.resolve(job)
+    assert resolved.output_dir == str(tmp_path / "Artist" / "2021 - Album")
+    assert resolved.filename_template == "03 - Song.mp3"
+
+
+def test_release_types_merge_ignores_kind(tmp_path):
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "separate_formats": False,
+            "separate_release_types": False,
+        }
+    )
+    sorter = Sorter(config)
+    for release_type, album, year in (
+        (ReleaseType.SINGLE, "Hit", 2020),
+        (ReleaseType.EP, "Short", 2019),
+    ):
+        resolved = sorter.resolve(
+            make_job(release_type=release_type, album=album, year=year)
+        )
+        assert resolved.output_dir == str(
+            tmp_path / "Artist" / f"{year} - {album}"
+        )
+
+
+def test_release_types_default_keeps_kind_folder(tmp_path):
+    config = FakeConfig(
+        {"download_folder": str(tmp_path), "separate_formats": False}
+    )
+    resolved = Sorter(config).resolve(
+        make_job(release_type=ReleaseType.ALBUM, album="Album", year=2021)
+    )
+    assert resolved.output_dir == str(
+        tmp_path / "Artist" / "Albums" / "2021 - Album"
+    )
+
+
 def test_various_without_date(tmp_path, base_config):
     sorter = Sorter(base_config)
     job = make_job(release_type=ReleaseType.VARIOUS, album="Mix", track_number=5)
@@ -75,11 +128,11 @@ def test_various_without_date(tmp_path, base_config):
     assert resolved.filename_template == "05 - Song.mp3"
 
 
-def test_various_with_release_date(tmp_path):
+def test_various_track_number_ignores_date_keys(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "filenames_include_release_date": True,
+            "video_date_prefix_standalone": True,
             "separate_formats": False,
         }
     )
@@ -89,10 +142,74 @@ def test_various_with_release_date(tmp_path):
         album="Mix",
         upload_date="20211005",
         track_number=5,
+        is_playlist=True,
     )
     resolved = sorter.resolve(job)
     assert resolved.output_dir == str(tmp_path / "Mix")
-    assert resolved.filename_template == "2021.10.05 - Song.mp3"
+    assert resolved.filename_template == "05 - Song.mp3"
+
+
+def test_playlist_date_prefix_default_on(tmp_path):
+    config = FakeConfig(
+        {"download_folder": str(tmp_path), "separate_formats": False}
+    )
+    sorter = Sorter(config)
+    job = make_job(
+        release_type=ReleaseType.VARIOUS,
+        album="Mix",
+        upload_date="20211005",
+        is_playlist=True,
+    )
+    assert sorter.resolve(job).filename_template == "2021.10.05 - Song.mp3"
+
+
+def test_playlist_date_prefix_off(tmp_path):
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "separate_formats": False,
+            "video_date_prefix_playlist": False,
+        }
+    )
+    sorter = Sorter(config)
+    job = make_job(
+        release_type=ReleaseType.VARIOUS,
+        album="Mix",
+        upload_date="20211005",
+        is_playlist=True,
+    )
+    assert sorter.resolve(job).filename_template == "Song.mp3"
+
+
+def test_channel_video_has_no_number_or_date(tmp_path):
+    config = FakeConfig(
+        {"download_folder": str(tmp_path), "separate_formats": False}
+    )
+    sorter = Sorter(config)
+    job = make_job(
+        release_type=ReleaseType.VARIOUS,
+        album="Channel",
+        upload_date="20211005",
+        is_playlist=False,
+    )
+    assert sorter.resolve(job).filename_template == "Song.mp3"
+
+
+def test_channel_video_date_prefix_by_standalone_key(tmp_path):
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "separate_formats": False,
+            "video_date_prefix_standalone": True,
+        }
+    )
+    sorter = Sorter(config)
+    job = make_job(
+        release_type=ReleaseType.VARIOUS,
+        album="Channel",
+        upload_date="20211005",
+    )
+    assert sorter.resolve(job).filename_template == "2021.10.05 - Song.mp3"
 
 
 def test_single_track_without_date(tmp_path, base_config):
@@ -106,7 +223,7 @@ def test_single_track_with_release_date(tmp_path):
     config = FakeConfig(
         {
             "download_folder": str(tmp_path),
-            "filenames_include_release_date": True,
+            "video_date_prefix_standalone": True,
         }
     )
     sorter = Sorter(config)
@@ -192,7 +309,7 @@ def test_sanitize_strips_control_chars(tmp_path, base_config):
 
 def test_sanitize_disabled_keeps_control_chars(tmp_path):
     config = FakeConfig(
-        {"download_folder": str(tmp_path), "filenames_sanitize": False}
+        {"download_folder": str(tmp_path), "general_sanitize_names": False}
     )
     sorter = Sorter(config)
     resolved = sorter.resolve(make_job(title="a\x07b:c"))
@@ -236,7 +353,7 @@ def test_artist_folder_article_to_end(tmp_path):
         {
             "download_folder": str(tmp_path),
             "separate_formats": False,
-            "filenames_article_to_end": True,
+            "folder_article_to_end": True,
         }
     )
     sorter = Sorter(config)
@@ -273,10 +390,55 @@ def test_article_to_end_ignores_various(tmp_path):
         {
             "download_folder": str(tmp_path),
             "separate_formats": False,
-            "filenames_article_to_end": True,
+            "folder_article_to_end": True,
         }
     )
     sorter = Sorter(config)
     job = make_job(release_type=ReleaseType.VARIOUS, album="The Mix")
     resolved = sorter.resolve(job)
     assert resolved.output_dir == str(tmp_path / "The Mix")
+
+
+def test_no_overwrite_hash_fallback_past_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr("sorter.sorter.OVERWRITE_INDEX_MAX", 2)
+    for name in ("Song.mp3", "Song_1.mp3", "Song_2.mp3"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "overwrite": "no_overwrite",
+            "separate_formats": False,
+        }
+    )
+    sorter = Sorter(config)
+    resolved = sorter.resolve(make_job())
+    name = resolved.filename_template
+    assert name.startswith("Song_")
+    assert name.endswith(".mp3")
+    assert name not in ("Song_1.mp3", "Song_2.mp3")
+    assert len(name) == len("Song_") + 8 + len(".mp3")
+
+
+def test_sanitize_reserved_windows_device_names(tmp_path, base_config):
+    sorter = Sorter(base_config)
+    for title in ("CON", "nul", "COM1"):
+        resolved = sorter.resolve(make_job(title=title))
+        assert resolved.filename_template == f"{title}_.mp3"
+
+
+def test_sanitize_reserved_name_with_dot_suffix(tmp_path, base_config):
+    sorter = Sorter(base_config)
+    resolved = sorter.resolve(make_job(title="CON.things"))
+    assert resolved.filename_template == "CON_.things.mp3"
+
+
+def test_sanitize_minimal_guards_reserved_names(tmp_path):
+    config = FakeConfig(
+        {
+            "download_folder": str(tmp_path),
+            "general_sanitize_names": False,
+        }
+    )
+    sorter = Sorter(config)
+    resolved = sorter.resolve(make_job(title="CON"))
+    assert resolved.filename_template == "CON_.mp3"

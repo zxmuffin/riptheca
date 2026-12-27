@@ -23,11 +23,13 @@ from downloader.pacing import PacingBudget, RateLimitError
 from downloader.ytdlp_downloader import (
     DownloadGate,
     YTDLPDownloader,
+    _BatchAbortedError,
     _BotDetectionError,
     _CancelledError,
     _ConversionError,
     _DrainedError,
     _FormatUnavailableError,
+    _GeoBlockedError,
     _JSChallengeError,
     _RetryableDownloadError,
     _StallWatchdog,
@@ -142,7 +144,7 @@ def test_common_args_audio_defaults(mocker):
     args = downloader._common_args(make_audio_job())
     for flag in [
         "--newline", "--remote-components",
-        "ejs:npm", "--geo-bypass", "--sleep-requests", "0.2",
+        "ejs:npm", "--geo-bypass", "--sleep-requests", "0.5",
         "--sleep-interval", "1", "--max-sleep-interval", "2",
         "--extractor-retries", "2", "--retry-sleep", "5",
         "--cache-dir", "--retries", "3",
@@ -217,13 +219,24 @@ def test_common_args_video_ignores_audio_client(mocker):
 
 def test_common_args_audio_client_multi_list(mocker):
     config = make_config(
+        mocker, youtube_audio_client="android,ios"
+    )
+    downloader = YTDLPDownloader(config=config)
+    mocker.patch.object(downloader, "_node_available", return_value=False)
+    args = downloader._common_args(make_audio_job())
+    idx = args.index("--extractor-args")
+    assert args[idx + 1] == "youtube:player_client=android,ios"
+
+
+def test_common_args_audio_client_web_embedded_falls_back(mocker):
+    config = make_config(
         mocker, youtube_audio_client="web_embedded,visionos"
     )
     downloader = YTDLPDownloader(config=config)
     mocker.patch.object(downloader, "_node_available", return_value=False)
     args = downloader._common_args(make_audio_job())
     idx = args.index("--extractor-args")
-    assert args[idx + 1] == "youtube:player_client=web_embedded,visionos"
+    assert args[idx + 1] == "youtube:player_client=default"
 
 
 def test_cookie_args_browser(mocker):
@@ -364,7 +377,7 @@ def test_mode_args_video_sort(mocker):
 
 
 def test_mode_args_no_embed_thumbnail(mocker):
-    config = make_config(mocker, embed_thumbnail_mp3=False)
+    config = make_config(mocker, music_embed_thumbnail_mp3=False)
     downloader = YTDLPDownloader(config=config)
     args = downloader._mode_args(make_video_job())
     assert "--embed-thumbnail" not in args
@@ -668,8 +681,9 @@ def test_download_includes_print_to_file_args(mocker, tmp_path):
     assert "release_year" in args
     assert "playlist_title" not in args
     assert "after_move:title" in args
-    assert args.count("--print-to-file") == 5
+    assert args.count("--print-to-file") == 6
     assert args[-1] == job.url
+    assert "encoding" not in popen.call_args.kwargs
 
 
 def test_download_once_does_not_create_playlist_title_tmp(
@@ -693,7 +707,7 @@ def test_ytdlp_args_do_not_include_playlist_title(mocker, tmp_path):
     job = make_audio_job(output_dir=str(tmp_path))
     downloader._download_once(job, reporter, "task-1")
     args = popen.call_args.args[0]
-    assert args.count("--print-to-file") == 5
+    assert args.count("--print-to-file") == 6
     assert "playlist_title" not in args
 
 
@@ -752,7 +766,7 @@ def test_download_403_retries_and_succeeds(mocker, tmp_path):
         ],
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -770,7 +784,7 @@ def test_download_403_retries_exhausted(mocker, tmp_path):
     failure = (["ERROR: HTTP Error 403: Forbidden\n"], 1)
     popen, _ = install_popen_sequence(mocker, [failure, failure, failure])
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -781,6 +795,26 @@ def test_download_403_retries_exhausted(mocker, tmp_path):
     reporter.finish_task.assert_called_once_with(
         YTDLPDownloader._task_id(job), outcome="failed"
     )
+
+
+def test_download_failure_discards_produced_output(mocker, tmp_path):
+    reporter = make_reporter(mocker)
+    target = tmp_path / "Track.opus"
+    target.write_bytes(b"partial")
+    patch_tmp(mocker, files_content=f"{target}\n")
+    popen, _ = install_popen_sequence(
+        mocker,
+        [(["ERROR: [download] Got error: 0 bytes read\n"], 1)],
+    )
+    config = make_config(
+        mocker, job_retries=0, job_retry_sleep_seconds=0
+    )
+    downloader = YTDLPDownloader(config=config)
+    job = make_audio_job(output_dir=str(tmp_path))
+    with pytest.raises(_RetryableDownloadError):
+        downloader.download(job, reporter)
+    assert not target.exists()
+    assert popen.call_count == 1
 
 
 def test_download_429_retries(mocker, tmp_path):
@@ -794,7 +828,7 @@ def test_download_429_retries(mocker, tmp_path):
         ],
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -814,7 +848,7 @@ def test_download_socket_timeout_retries(mocker, tmp_path):
         ],
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -840,14 +874,14 @@ def test_classify_error_format_unavailable():
     assert exc.category == FailureCategory.FORMAT_UNAVAILABLE
 
 
-def test_classify_error_no_data_blocks_is_format_unavailable():
+def test_classify_error_no_data_blocks_is_network():
     downloader = YTDLPDownloader()
     stderr = "error: did not get any data blocks"
     exc = downloader._classify_error(
         stderr, "ERROR: Did not get any data blocks", 1, "https://x"
     )
-    assert isinstance(exc, _FormatUnavailableError)
-    assert exc.category == FailureCategory.FORMAT_UNAVAILABLE
+    assert isinstance(exc, _RetryableDownloadError)
+    assert exc.category == FailureCategory.NETWORK
 
 
 def test_classify_error_only_images_is_format_unavailable():
@@ -900,6 +934,57 @@ def test_classify_error_timeout_category():
     assert exc.category == FailureCategory.TIMEOUT
 
 
+def test_classify_error_geo_blocked_is_typed():
+    downloader = YTDLPDownloader()
+    error_line = (
+        "ERROR: [youtube] Gqrfluh2LUM: The uploader has not made "
+        "this video available in your country"
+    )
+    stderr = (
+        error_line.lower()
+        + "\nthis video is available in andorra, united arab emirates.\n"
+        "you might want to use a vpn or a proxy server (with --proxy) "
+        "to workaround."
+    )
+    exc = downloader._classify_error(
+        stderr, error_line, 1, "https://x"
+    )
+    assert isinstance(exc, _GeoBlockedError)
+    assert exc.category is FailureCategory.GEO_BLOCKED
+    assert not isinstance(exc, _RetryableDownloadError)
+
+
+def test_classify_error_geo_blocked_ignores_country_list():
+    downloader = YTDLPDownloader()
+    countries = ", ".join(
+        f"country {index}" for index in range(1, 300)
+    )
+    stderr = (
+        "error: [youtube] abc: the uploader has not made this video "
+        "available in your country\n"
+        f"this video is available in {countries}.\n"
+        "you might want to use a vpn or a proxy server (with --proxy) "
+        "to workaround."
+    )
+    exc = downloader._classify_error(stderr, "last", 1, "https://x")
+    assert isinstance(exc, _GeoBlockedError)
+
+
+def test_classify_error_connection_reset_is_network():
+    downloader = YTDLPDownloader()
+    last_line = (
+        "WARNING: [youtube] 7sHapo_Ls-A: Download of e03ac44d-tv "
+        "failed: ('Connection aborted.', ConnectionResetError(10054, "
+        "'\\ufffd\\ufffd\\ufffd \\ufffd\\ufffd\\ufffd', None, 10054, None))"
+    )
+    exc = downloader._classify_error(
+        last_line.lower(), last_line, 1, "https://x"
+    )
+    assert isinstance(exc, _RetryableDownloadError)
+    assert exc.category is FailureCategory.NETWORK
+    assert downloader._sleep_escalated is False
+
+
 def test_download_bot_detection_no_retry(mocker, tmp_path):
     reporter = make_reporter(mocker)
     patch_tmp(mocker)
@@ -908,7 +993,7 @@ def test_download_bot_detection_no_retry(mocker, tmp_path):
         [(["ERROR: Sign in to confirm you're not a bot.\n"], 1)],
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -924,7 +1009,7 @@ def test_download_video_unavailable_no_retry(mocker, tmp_path):
         mocker, [(["ERROR: Video unavailable\n"], 1)]
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -940,7 +1025,7 @@ def test_download_cancelled_during_sleep(mocker, tmp_path):
         mocker, [(["ERROR: HTTP Error 403: Forbidden\n"], 1)]
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=1.0
+        mocker, job_retries=2, job_retry_sleep_seconds=1
     )
     downloader = YTDLPDownloader(config=config)
 
@@ -960,7 +1045,7 @@ def test_download_cancelled_before_retry(mocker, tmp_path):
     reporter = make_reporter(mocker)
     patch_tmp(mocker, files_content="/x.mp3\n")
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     proc = mocker.Mock()
@@ -989,7 +1074,7 @@ def test_retry_attempts_from_config(mocker, tmp_path):
         mocker, [(["ERROR: HTTP Error 403: Forbidden\n"], 1)]
     )
     config = make_config(
-        mocker, retry_403_attempts=0, retry_403_sleep_seconds=0
+        mocker, job_retries=0, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -1011,7 +1096,7 @@ def test_retry_sleep_from_config(mocker, tmp_path):
         ],
     )
     config = make_config(
-        mocker, retry_403_attempts=1, retry_403_sleep_seconds=0.1
+        mocker, job_retries=1, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -1023,13 +1108,32 @@ def test_retry_sleep_from_config(mocker, tmp_path):
     assert popen.call_count == 2
 
 
+def test_retry_sleep_seconds_reads_config(mocker):
+    config = make_config(mocker, job_retry_sleep_seconds=7)
+    downloader = YTDLPDownloader(config=config)
+    assert downloader._retry_sleep_seconds() == 7
+
+
+def test_retry_sleep_seconds_clamped(mocker):
+    config = make_config(mocker, job_retry_sleep_seconds=999)
+    downloader = YTDLPDownloader(config=config)
+    assert downloader._retry_sleep_seconds() == 60
+
+
+def test_ytdlp_retry_sleep_seconds_in_args(mocker):
+    config = make_config(mocker, ytdlp_retry_sleep_seconds=9)
+    downloader = YTDLPDownloader(config=config)
+    args = downloader._common_args(make_audio_job())
+    assert args[args.index("--retry-sleep") + 1] == "9"
+
+
 def test_retry_attempts_clamped(mocker, tmp_path):
     reporter = make_reporter(mocker)
     patch_tmp(mocker, files_content="/x.mp3\n")
     failure = (["ERROR: HTTP Error 403: Forbidden\n"], 1)
     popen, _ = install_popen_sequence(mocker, [failure] * 6)
     config = make_config(
-        mocker, retry_403_attempts=10, retry_403_sleep_seconds=0
+        mocker, job_retries=10, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -1369,9 +1473,47 @@ def test_title_mismatch_ignores_decorations_and_missing():
     assert downloader._title_mismatch("Song", "song") is False
 
 
+def test_title_mismatch_logs_to_file_not_panel(
+    mocker, tmp_path, caplog
+):
+    reporter = make_reporter(mocker)
+    patch_tmp(mocker, files_content="/path/to/Track.mp3\n")
+    patch_popen(
+        mocker,
+        ["[download] 50.0%\n", "[download] 100.0%\n"],
+        returncode=0,
+    )
+    downloader = YTDLPDownloader(bin_dir=str(tmp_path / "bin"))
+    real_read = YTDLPDownloader._read_first_line
+
+    def read_first_line(path):
+        if path.endswith(".title.txt"):
+            return "Downloaded Title"
+        return real_read(path)
+
+    mocker.patch.object(
+        YTDLPDownloader,
+        "_read_first_line",
+        side_effect=read_first_line,
+    )
+    job = make_audio_job(
+        title="Resolved Title", output_dir=str(tmp_path)
+    )
+    with caplog.at_level(
+        "WARNING", logger="downloader.ytdlp_downloader"
+    ):
+        result = downloader.download(job, reporter)
+    assert result == "/path/to/Track.mp3"
+    reporter.log.assert_not_called()
+    assert any(
+        "title mismatch" in record.getMessage().lower()
+        for record in caplog.records
+    )
+
+
 # ------------------------------------------------------------ date rename
 def test_date_prefix_renames_placeholder(mocker, tmp_path):
-    config = make_config(mocker, filenames_include_release_date=True)
+    config = make_config(mocker, video_date_prefix_standalone=True)
     downloader = YTDLPDownloader(config=config)
     file_path = tmp_path / "0000.00.00 - Title.mp3"
     file_path.write_text("x")
@@ -1390,7 +1532,7 @@ def test_date_prefix_renames_placeholder(mocker, tmp_path):
 
 
 def test_date_prefix_skips_real_date(mocker, tmp_path):
-    config = make_config(mocker, filenames_include_release_date=True)
+    config = make_config(mocker, video_date_prefix_standalone=True)
     downloader = YTDLPDownloader(config=config)
     file_path = tmp_path / "2021.08.10 - Title.mp3"
     file_path.write_text("x")
@@ -1401,7 +1543,7 @@ def test_date_prefix_skips_real_date(mocker, tmp_path):
 
 
 def test_date_prefix_year_only_not_renamed(mocker, tmp_path):
-    config = make_config(mocker, filenames_include_release_date=True)
+    config = make_config(mocker, video_date_prefix_standalone=True)
     downloader = YTDLPDownloader(config=config)
     file_path = tmp_path / "0000.00.00 - Title.mp3"
     file_path.write_text("x")
@@ -1418,7 +1560,7 @@ def test_date_prefix_year_only_not_renamed(mocker, tmp_path):
 
 
 def test_date_prefix_disabled(mocker, tmp_path):
-    config = make_config(mocker, filenames_include_release_date=False)
+    config = make_config(mocker, video_date_prefix_standalone=False)
     downloader = YTDLPDownloader(config=config)
     file_path = tmp_path / "0000.00.00 - Title.mp3"
     file_path.write_text("x")
@@ -1428,8 +1570,45 @@ def test_date_prefix_disabled(mocker, tmp_path):
     assert result == str(file_path)
 
 
+def test_date_prefix_playlist_key_renames_placeholder(mocker, tmp_path):
+    config = make_config(
+        mocker,
+        video_date_prefix_standalone=False,
+        video_date_prefix_playlist=True,
+    )
+    downloader = YTDLPDownloader(config=config)
+    file_path = tmp_path / "0000.00.00 - Title.mkv"
+    file_path.write_text("x")
+    upload = tmp_path / "up.txt"
+    write_file(upload, "20210810\n")
+    release = tmp_path / "rel.txt"
+    write_file(release, "")
+    year = tmp_path / "yr.txt"
+    write_file(year, "")
+    result = downloader._maybe_apply_date_prefix(
+        str(file_path), str(upload), str(release), str(year),
+        is_playlist=True,
+    )
+    assert result == str(tmp_path / "2021.08.10 - Title.mkv")
+
+
+def test_date_prefix_playlist_key_off_skips(mocker, tmp_path):
+    config = make_config(
+        mocker,
+        video_date_prefix_standalone=True,
+        video_date_prefix_playlist=False,
+    )
+    downloader = YTDLPDownloader(config=config)
+    file_path = tmp_path / "0000.00.00 - Title.mkv"
+    file_path.write_text("x")
+    result = downloader._maybe_apply_date_prefix(
+        str(file_path), "a", "b", "c", is_playlist=True
+    )
+    assert result == str(file_path)
+
+
 def test_date_prefix_skips_na_uses_release(mocker, tmp_path):
-    config = make_config(mocker, filenames_include_release_date=True)
+    config = make_config(mocker, video_date_prefix_standalone=True)
     downloader = YTDLPDownloader(config=config)
     file_path = tmp_path / "0000.00.00 - Title.mp3"
     file_path.write_text("x")
@@ -1494,7 +1673,7 @@ def test_read_first_line_skips_na(tmp_path):
 def test_audio_sleep_profile_is_short(mocker):
     downloader = YTDLPDownloader(config=make_config(mocker))
     args = downloader._common_args(make_audio_job())
-    assert args[args.index("--sleep-requests") + 1] == "0.2"
+    assert args[args.index("--sleep-requests") + 1] == "0.5"
     assert args[args.index("--sleep-interval") + 1] == "1"
     assert args[args.index("--max-sleep-interval") + 1] == "2"
 
@@ -1533,12 +1712,12 @@ def test_403_escalates_audio_sleep_profile(mocker):
 def test_max_concurrent_downloads_default(mocker):
     config = make_config(mocker)
     downloader = YTDLPDownloader(config=config)
-    assert downloader._max_concurrent_downloads() == 4
+    assert downloader._max_concurrent_downloads() == 12
 
 
 @pytest.mark.parametrize(
     "value,expected",
-    [(16, 16), (0, 1), (-3, 1), ("garbage", 4), (100, 16)],
+    [(16, 16), (0, 1), (-3, 1), ("garbage", 12), (100, 16)],
 )
 def test_max_concurrent_downloads_clamped(mocker, value, expected):
     config = make_config(mocker, max_concurrent_downloads=value)
@@ -1829,7 +2008,7 @@ def test_download_retry_resets_start_task(mocker, tmp_path):
         ],
     )
     config = make_config(
-        mocker, retry_403_attempts=2, retry_403_sleep_seconds=0
+        mocker, job_retries=2, job_retry_sleep_seconds=0
     )
     downloader = YTDLPDownloader(config=config)
     job = make_audio_job(output_dir=str(tmp_path))
@@ -1927,6 +2106,23 @@ def test_downloader_concurrency_is_live(mocker):
     assert downloader.concurrency() == 2
     downloader.set_concurrency(5)
     assert downloader.concurrency() == 5
+
+
+def test_refresh_pacing_reapplies_the_profile(mocker):
+    config = make_config(mocker, max_concurrent_downloads=12)
+    downloader = YTDLPDownloader(config=config)
+    assert downloader.concurrency() == 12
+    overrides = {
+        "max_concurrent_downloads": 2,
+        "max_downloads_per_hour": 300,
+        "download_burst_minutes": 5,
+    }
+    config.get.side_effect = (
+        lambda key, default=None: overrides.get(key, default)
+    )
+    downloader.refresh_pacing()
+    assert downloader.concurrency() == 2
+    assert downloader._pacing.capacity() == 25.0
 
 
 def test_download_gate_limit_clamps():
@@ -2171,6 +2367,38 @@ def test_pacing_state_survives_restart(mocker, tmp_path):
 
 
 # ------------------------------------------------- F3 probe
+def test_stop_persists_pacing_state(mocker, tmp_path):
+    path = tmp_path / "pacing_state.json"
+    first = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=60),
+        pacing_path=str(path),
+    )
+    assert first._pacing.allow() is True
+    first.stop()
+    assert path.exists()
+    second = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=60),
+        pacing_path=str(path),
+    )
+    assert second._pacing.tokens() < second._pacing.capacity()
+
+
+def test_clear_block_persists_pacing_state(mocker, tmp_path):
+    path = tmp_path / "pacing_state.json"
+    first = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=3600),
+        pacing_path=str(path),
+    )
+    first._note_rate_limit()
+    assert first.is_rate_limited() is True
+    first._finish_rate_limit_pause(make_reporter(mocker))
+    second = YTDLPDownloader(
+        config=make_config(mocker, max_downloads_per_hour=3600),
+        pacing_path=str(path),
+    )
+    assert second.is_rate_limited() is False
+
+
 def test_pacing_arm_probe_allows_one_start():
     budget = PacingBudget()
     budget.set_budget(3600)
@@ -2223,7 +2451,7 @@ def test_rate_limit_message_mentions_f3_try_now(mocker):
     downloader._note_rate_limit()
     downloader._announce_rate_limit(reporter)
     text = reporter.log.call_args.args[1]
-    assert "F3 = try now" in text
+    assert "press F3 to try now" in text
 
 
 def test_probe_failure_announces_still_rate_limited(mocker):
@@ -2246,3 +2474,208 @@ def test_probe_success_lifts_cooldown(mocker, tmp_path):
     )
     assert downloader.is_rate_limited() is False
     assert downloader._probe_in_flight is False
+
+
+# ------------------------------------------------- bot / 429 breaker
+def test_soft_block_keeps_tokens_and_blocks():
+    budget = PacingBudget()
+    budget.set_budget(3600)
+    before = budget.tokens()
+    deadline = budget.soft_block(60)
+    assert budget.is_blocked() is True
+    assert deadline == pytest.approx(time.time() + 60, abs=5)
+    assert budget.tokens() == before
+
+
+def test_download_bot_detection_pauses_gate_once(mocker, tmp_path):
+    reporter = make_reporter(mocker)
+    patch_tmp(mocker)
+    popen, _ = install_popen_sequence(
+        mocker,
+        [(["ERROR: Sign in to confirm you're not a bot.\n"], 1)],
+    )
+    config = make_config(
+        mocker, job_retries=2, job_retry_sleep_seconds=0
+    )
+    downloader = YTDLPDownloader(config=config)
+    job = make_audio_job(output_dir=str(tmp_path))
+    with pytest.raises(_BotDetectionError):
+        downloader.download(job, reporter)
+    assert popen.call_count == 1
+    assert downloader.is_rate_limited() is True
+    assert downloader._rate_limit_hits == 0
+    assert "flagged us as a bot" in reporter.log.call_args.args[1].lower()
+    downloader._announce_bot_detection(reporter)
+    assert reporter.log.call_count == 1
+
+
+def test_bot_detection_aborts_batch_admission(mocker, tmp_path):
+    reporter = make_reporter(mocker)
+    patch_tmp(mocker)
+    popen, _ = install_popen_sequence(
+        mocker,
+        [(["ERROR: Sign in to confirm you're not a bot.\n"], 1)],
+    )
+    config = make_config(
+        mocker, job_retries=2, job_retry_sleep_seconds=0
+    )
+    downloader = YTDLPDownloader(config=config)
+    job = make_audio_job(output_dir=str(tmp_path))
+    with pytest.raises(_BotDetectionError):
+        downloader.download(job, reporter)
+    assert popen.call_count == 1
+    assert downloader._bot_abort.is_set() is True
+    assert downloader._sleep_escalated is True
+    # A queued job of the same batch is rejected at the gate and the
+    # worker reports it as skipped, not as another failure.
+    with pytest.raises(_BatchAbortedError):
+        downloader._gate.acquire(downloader._stop_event)
+    assert downloader._run_job_safe(job, reporter, None, None) == (
+        False,
+        None,
+        None,
+        None,
+    )
+    assert popen.call_count == 1
+
+
+def test_bot_detection_escalates_audio_sleep_args(mocker):
+    downloader = YTDLPDownloader(
+        config=make_config(
+            mocker,
+            sleep_requests=0.5,
+            min_sleep_interval=1,
+            max_sleep_interval=5,
+        )
+    )
+    job = make_audio_job()
+    assert downloader._sleep_args(job)[-1] == "2"
+    downloader._note_bot_detection()
+    assert downloader._sleep_args(job)[-1] == "5"
+
+
+def test_bot_pause_ladder_grows_once_per_wave(mocker):
+    downloader = YTDLPDownloader(config=make_config(mocker))
+    first = downloader._note_bot_detection()
+    second = downloader._note_bot_detection()
+    assert downloader._bot_hits == 1
+    assert second == pytest.approx(first, abs=1)
+    downloader._bot_pause_until = 0.0
+    deadline = downloader._note_bot_detection()
+    assert downloader._bot_hits == 2
+    assert deadline == pytest.approx(time.time() + 300, abs=5)
+
+
+def test_successful_download_resets_bot_ladder(mocker, tmp_path):
+    patch_tmp(mocker, files_content="/x.mp3\n")
+    patch_popen(mocker, [], returncode=0)
+    downloader = YTDLPDownloader()
+    downloader._note_bot_detection()
+    assert downloader._bot_hits == 1
+    downloader._pacing.clear_block()
+    downloader.download(
+        make_audio_job(output_dir=str(tmp_path)),
+        make_reporter(mocker),
+    )
+    assert downloader._bot_hits == 0
+    assert downloader._bot_abort.is_set() is False
+
+
+def test_download_429_exhaustion_opens_breaker(mocker, tmp_path):
+    reporter = make_reporter(mocker)
+    patch_tmp(mocker)
+    popen, _ = install_popen_sequence(
+        mocker,
+        [
+            (["ERROR: HTTP Error 429: Too Many Requests\n"], 1),
+            (["ERROR: HTTP Error 429: Too Many Requests\n"], 1),
+        ],
+    )
+    config = make_config(
+        mocker, job_retries=1, job_retry_sleep_seconds=0
+    )
+    downloader = YTDLPDownloader(config=config)
+    job = make_audio_job(output_dir=str(tmp_path))
+    with pytest.raises(_RetryableDownloadError) as info:
+        downloader.download(job, reporter)
+    assert info.value.category is FailureCategory.HTTP_429
+    assert popen.call_count == 2
+    assert downloader.is_rate_limited() is True
+    assert downloader._rate_limit_hits == 1
+
+
+def test_is_rate_limit_text_extended_markers():
+    assert YTDLPDownloader._is_rate_limit_text(
+        "error: too many requests"
+    )
+    assert YTDLPDownloader._is_rate_limit_text("http error 429")
+    assert YTDLPDownloader._is_rate_limit_text("rate limit exceeded")
+
+
+def test_audio_sleep_args_read_audio_profile(mocker):
+    config = make_config(
+        mocker,
+        audio_sleep_requests=1.5,
+        audio_min_sleep_interval=3,
+        audio_max_sleep_interval=10,
+    )
+    downloader = YTDLPDownloader(config=config)
+    args = downloader._sleep_args(make_audio_job())
+    assert args[args.index("--sleep-requests") + 1] == "1.5"
+    assert args[args.index("--sleep-interval") + 1] == "3"
+    assert args[args.index("--max-sleep-interval") + 1] == "10"
+
+
+def test_audio_sleep_args_raise_inverted_bounds(mocker):
+    config = make_config(
+        mocker,
+        audio_min_sleep_interval=9,
+        audio_max_sleep_interval=2,
+    )
+    downloader = YTDLPDownloader(config=config)
+    args = downloader._sleep_args(make_audio_job())
+    assert args[args.index("--max-sleep-interval") + 1] == "9"
+
+
+def test_burst_minutes_scale_bucket_capacity():
+    budget = PacingBudget()
+    budget.set_budget(1250, burst_minutes=10)
+    assert budget.capacity() == pytest.approx(208.33, abs=0.5)
+    budget.set_budget(1250, burst_minutes=1)
+    assert budget.capacity() == pytest.approx(20.83, abs=0.5)
+
+
+def test_bot_cooldown_ladder_reads_config(mocker):
+    config = make_config(mocker, bot_cooldown_minutes="2,4")
+    downloader = YTDLPDownloader(config=config)
+    first = downloader._note_bot_detection()
+    assert first == pytest.approx(time.time() + 120, abs=5)
+    downloader._bot_pause_until = 0.0
+    second = downloader._note_bot_detection()
+    assert second == pytest.approx(time.time() + 240, abs=5)
+
+
+def test_rate_limit_ladder_reads_config(mocker):
+    config = make_config(mocker, rate_limit_cooldown_minutes="5")
+    downloader = YTDLPDownloader(config=config)
+    now = time.time()
+    assert downloader._note_rate_limit() == pytest.approx(
+        now + 300, abs=5
+    )
+
+
+def test_common_args_read_ytdlp_retries(mocker):
+    config = make_config(
+        mocker,
+        ytdlp_retries=1,
+        ytdlp_fragment_retries=2,
+        ytdlp_extractor_retries=0,
+    )
+    downloader = YTDLPDownloader(config=config)
+    mocker.patch.object(
+        downloader, "_node_available", return_value=False
+    )
+    args = downloader._common_args(make_audio_job())
+    assert args[args.index("--retries") + 1] == "1"
+    assert args[args.index("--fragment-retries") + 1] == "2"
+    assert args[args.index("--extractor-retries") + 1] == "0"

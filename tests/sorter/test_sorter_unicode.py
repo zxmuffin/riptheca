@@ -48,7 +48,7 @@ def test_fold_keeps_escaped_separator_stable(mocker):
 def test_fold_disabled_keeps_original_glyphs(mocker):
     sorter = Sorter(
         make_config(
-            mocker, download_folder="dl", filenames_force_unicode=False
+            mocker, download_folder="dl", general_force_unicode=False
         )
     )
     title = _math_bold_italic("HEAVENLY")

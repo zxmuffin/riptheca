@@ -36,16 +36,20 @@ def make_runner(mocker, tmp_path, actual_title):
     return ReleaseTaskRunner(server), server
 
 
-def test_reconcile_title_renames_and_retitles(mocker, tmp_path):
+def test_reconcile_title_renames_and_retitles(
+    mocker, tmp_path, caplog
+):
     runner, server = make_runner(mocker, tmp_path, "Real Title")
     source = tmp_path / "01 - Wrong Title.opus"
     source.write_text("x")
-    path, job = runner._reconcile_title(make_job(), str(source))
+    with caplog.at_level("INFO", logger="server.task_runner"):
+        path, job = runner._reconcile_title(make_job(), str(source))
     assert path == str(tmp_path / "01 - Real Title.opus")
     assert (tmp_path / "01 - Real Title.opus").exists()
     assert not source.exists()
     assert job.title == "Real Title"
-    server.progress.log.assert_called_once()
+    server.progress.log.assert_not_called()
+    assert "title rename" in caplog.text
 
 
 def test_reconcile_title_keeps_path_when_titles_match(mocker, tmp_path):
@@ -67,6 +71,36 @@ def test_reconcile_title_keeps_old_name_when_actual_missing(
     path, job = runner._reconcile_title(make_job(), str(source))
     assert path == str(source)
     assert job.title == "Wrong Title"
+
+
+def test_reconcile_title_moves_integrity_index(mocker, tmp_path):
+    runner, server = make_runner(mocker, tmp_path, "Real Title")
+    source = tmp_path / "01 - Wrong Title.opus"
+    source.write_text("x")
+    path, _job = runner._reconcile_title(make_job(), str(source))
+    assert path == str(tmp_path / "01 - Real Title.opus")
+    server.downloader.move_index_entry.assert_called_once_with(
+        str(source), str(tmp_path / "01 - Real Title.opus")
+    )
+
+
+def test_reconcile_title_rename_failure_keeps_index(mocker, tmp_path):
+    runner, server = make_runner(mocker, tmp_path, "Real Title")
+    source = tmp_path / "01 - Wrong Title.opus"
+    source.write_text("x")
+    (tmp_path / "01 - Real Title.opus").mkdir()
+    path, _job = runner._reconcile_title(make_job(), str(source))
+    assert path == str(source)
+    server.downloader.move_index_entry.assert_not_called()
+
+
+def test_reconcile_title_no_index_move_when_titles_match(mocker, tmp_path):
+    runner, server = make_runner(mocker, tmp_path, "Wrong Title")
+    source = tmp_path / "01 - Wrong Title.opus"
+    source.write_text("x")
+    path, _job = runner._reconcile_title(make_job(), str(source))
+    assert path == str(source)
+    server.downloader.move_index_entry.assert_not_called()
 
 
 def test_process_groups_stops_after_current_group_on_drain(
@@ -121,6 +155,16 @@ def test_finalize_marks_cancelled_on_drain(mocker):
     server._session.record.assert_called_once_with(
         {"task": "t1", "s": "cancelled"}
     )
+
+
+def test_finalize_does_not_cleanup_cache(mocker):
+    server = mocker.Mock()
+    server.downloader.is_draining.return_value = False
+    runner = ReleaseTaskRunner(server)
+
+    runner._finalize_task("t1", [])
+
+    server.post_processor.cleanup_cache.assert_not_called()
 
 
 def test_handle_failed_records_session_event(mocker):
@@ -269,6 +313,26 @@ def test_handle_complete_updates_scope_counters(mocker):
 
     server.progress.update_scope.assert_called_with(
         "t1", done=1, failed=0
+    )
+
+
+def test_handle_complete_prunes_failed_track_by_original_title(mocker):
+    server = mocker.Mock()
+    server._download_base.return_value = "/tmp"
+    runner = ReleaseTaskRunner(server)
+    cursor = _ProgressCursor(task_id="t1", total=1)
+    job = make_job(title="Old Title")
+    reconciled = job.model_copy(update={"title": "New Title"})
+    runner._reconcile_title = mocker.Mock(
+        return_value=("/tmp/new.opus", reconciled)
+    )
+
+    runner._handle_complete(
+        cursor, job, "/tmp/new.opus", set(), threading.Lock()
+    )
+
+    server.tasks.remove_failed_track.assert_called_once_with(
+        job.url, "Old Title"
     )
 
 

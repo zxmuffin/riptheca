@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import re
@@ -21,6 +22,15 @@ def _make_reporter() -> tuple[RichReporter, StringIO]:
     stream = StringIO()
     reporter = RichReporter(console=Console(file=stream, force_terminal=False))
     return reporter, stream
+
+
+def _task_by_id(reporter: RichReporter, task_id: int):
+    """Row by TaskID: Rich keeps ids, the tasks list is not an index."""
+    return next(
+        task
+        for task in reporter._progress.tasks
+        if task.id == task_id
+    )
 
 
 def test_log_writes_console_logger(mocker):
@@ -466,27 +476,49 @@ def test_hidden_file_rows_are_not_counted_in_title():
         reporter.stop()
 
 
-def test_placeholder_rows():
+def test_placeholder_text_is_never_filled():
     reporter, _ = _make_reporter()
     try:
         reporter.start_task("t1", "a")
         reporter._update_progress_title()
-        assert "· · ·" not in reporter._placeholder_text.plain
-        assert (
-            reporter._placeholder_text.plain.count("\n")
-            == _TASKS_VISIBLE - 2
-        )
+        assert reporter._placeholder_text.plain == ""
+        for index in range(_TASKS_VISIBLE + 1):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        assert reporter._placeholder_text.plain == ""
     finally:
         reporter.stop()
 
 
-def test_placeholder_empty_when_full():
+def test_fourth_scope_keeps_a_header_row():
     reporter, _ = _make_reporter()
     try:
+        for index in range(4):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        assert reporter._scopes.visible_rows() == 4
+        assert reporter._scopes.hidden_summary() == (0, 0, 0)
+        assert reporter._scopes._summary_row_id is None
+    finally:
+        reporter.stop()
+
+
+def test_ten_scopes_leave_no_file_rows():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.start_task("f1", "finished")
+        reporter.finish_task("f1")
         for index in range(_TASKS_VISIBLE):
-            reporter.start_task(f"t{index}", f"t{index}")
-        reporter._update_progress_title()
-        assert reporter._placeholder_text.plain == ""
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        assert (
+            reporter._scopes.visible_rows() == _TASKS_VISIBLE
+        )
+        assert reporter._scopes._summary_row_id is None
+        assert "f1" not in reporter._tasks
     finally:
         reporter.stop()
 
@@ -1024,12 +1056,15 @@ def test_ask_yn_replaces_question_with_confirmed_receipt(mocker):
     )
     assert len(reporter._info_lines) == 1
     receipt = reporter._info_lines[0]
-    assert receipt.prefix == ""
+    assert re.fullmatch(r"\d\d:\d\d ", receipt.prefix)
     assert receipt.message.plain == "Retry > Confirmed"
     assert (
         receipt.message.spans[1].style
         == theme.PROMPT_ACK_CONFIRMED_STYLE
     )
+    stamped = reporter._render_info_text()
+    assert stamped.spans[0].style == theme.TIMESTAMP_STYLE
+    assert stamped.plain.startswith(receipt.prefix)
 
 
 def test_ask_yn_replaces_question_with_discarded_receipt(mocker):
@@ -1052,6 +1087,7 @@ def test_ask_yn_replaces_question_with_discarded_receipt(mocker):
         is False
     )
     receipt = reporter._info_lines[-1]
+    assert re.fullmatch(r"\d\d:\d\d ", receipt.prefix)
     assert receipt.message.plain == "Resume > Discarded"
     assert (
         receipt.message.spans[1].style
@@ -1816,6 +1852,133 @@ def test_set_footer_status_ignores_non_paused_text():
     assert reporter._footer_status == "PAUSED"
 
 
+def _narrow_reporter(width: int) -> RichReporter:
+    stream = StringIO()
+    console = Console(
+        file=stream, force_terminal=False, width=width
+    )
+    return RichReporter(console=console)
+
+
+def test_function_key_scan_codes_map_f6_f7():
+    from infra.progress import _FKEY_SCANCODES
+
+    assert _FKEY_SCANCODES[0x40] == "f6"
+    assert _FKEY_SCANCODES[0x41] == "f7"
+
+
+def test_dim_hint_uses_muted_styles():
+    from infra import themes as theme
+
+    reporter, _ = _make_reporter()
+    reporter.register_hotkey(
+        "f6", "F6/F7 Audio/Video Scan", lambda: None
+    )
+    reporter.set_hotkey_hint(
+        "f6", "F6/F7 Audio/Video Scan", dim=True
+    )
+    hints = reporter._footer_hints_text()
+    key_span = next(
+        span
+        for span in hints.spans
+        if hints.plain[span.start:span.end] == "F6/F7"
+    )
+    assert key_span.style == theme.FOOTER_KEY_STYLE_DIM
+
+
+def test_alert_hint_replaces_dim_state():
+    from infra import themes as theme
+
+    reporter, _ = _make_reporter()
+    reporter.register_hotkey(
+        "f6", "F6/F7 Audio/Video Scan", lambda: None
+    )
+    reporter.set_hotkey_hint(
+        "f6", "F6/F7 Audio/Video Scan", dim=True
+    )
+    reporter.set_hotkey_hint("f6", "F6/F7 Abort scan", alert=True)
+    hints = reporter._footer_hints_text()
+    key_span = next(
+        span
+        for span in hints.spans
+        if hints.plain[span.start:span.end] == "F6/F7"
+    )
+    assert key_span.style == theme.FOOTER_KEY_STYLE_ALERT
+    assert "F6/F7 Abort scan" in hints.plain
+
+
+def test_footer_truncation_marker_sits_at_dropped_group():
+    reporter = _narrow_reporter(40)
+    reporter.register_hotkey(
+        "f2", "F2 Open Folder", lambda: None, priority=40
+    )
+    reporter.register_hotkey(
+        "f6", "F6/F7 Audio/Video Scan", lambda: None, priority=45
+    )
+    reporter.register_hotkey(
+        "f10", "F10 Quit", lambda: None, priority=20
+    )
+    plain = reporter._footer_hints_text().plain
+    assert "F6/F7" not in plain
+    assert plain == "F2 Open Folder   …   F10 Quit"
+
+
+def test_footer_truncation_marker_is_dim():
+    from infra import themes as theme
+
+    reporter = _narrow_reporter(40)
+    reporter.register_hotkey(
+        "f2", "F2 Open Folder", lambda: None, priority=40
+    )
+    reporter.register_hotkey(
+        "f6", "F6/F7 Audio/Video Scan", lambda: None, priority=45
+    )
+    reporter.register_hotkey(
+        "f10", "F10 Quit", lambda: None, priority=20
+    )
+    hints = reporter._footer_hints_text()
+    marker = hints.plain.index("…")
+    span = next(
+        span
+        for span in hints.spans
+        if span.start <= marker < span.end
+    )
+    assert span.style == theme.FOOTER_TEXT_STYLE_DIM
+
+
+def test_scanning_badge_wins_over_paused():
+    from infra import themes as theme
+
+    reporter, _ = _make_reporter()
+    reporter.set_paused(True)
+    assert reporter._footer_status == "PAUSED"
+    reporter.set_scanning(True)
+    assert reporter._footer_status == "SCANNING"
+    assert (
+        reporter._progress_panel.border_style
+        == theme.BORDER_STYLE_ALERT
+    )
+    reporter.set_scanning(False)
+    assert reporter._footer_status == "PAUSED"
+    reporter.set_paused(False)
+    assert reporter._footer_status == ""
+
+
+def test_scanning_badge_blinks():
+    reporter, _ = _make_reporter()
+    reporter.set_scanning(True)
+    reporter._blink_on = True
+    reporter._blink_last = 0.0
+    reporter._tick_pause_blink()
+    assert reporter._blink_on is False
+
+
+def test_set_footer_status_accepts_scanning():
+    reporter, _ = _make_reporter()
+    reporter.set_footer_status("SCANNING")
+    assert reporter._footer_status == "SCANNING"
+
+
 def test_scope_header_tracks_done_and_total():
     reporter, _ = _make_reporter()
     try:
@@ -1866,6 +2029,85 @@ def test_failed_file_outcome_tracks_scope_active():
         assert task.fields["outcome"] == "failed"
         assert scope.active == 0
         assert reporter._scopes.for_file("f1") is None
+    finally:
+        reporter.stop()
+
+
+def test_retire_finished_drops_finished_scopes_and_file_rows():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s1", "Album", total=4)
+        reporter.start_task("f1", "Track 1", scope_id="s1")
+        reporter.finish_task("f1", outcome="failed")
+        reporter.end_scope("s1", failed=1, phase="done")
+        assert reporter._scopes.state("s1").header_visible
+
+        reporter.retire_finished()
+
+        scope = reporter._scopes.state("s1")
+        assert scope.dismissed is True
+        assert scope.retired is True
+        assert scope.header_visible is False
+        assert reporter._tasks == {}
+        assert reporter._scopes.hidden_summary() == (0, 0, 0)
+    finally:
+        reporter.stop()
+
+
+def test_scanning_scope_keeps_header_with_single_item():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope(
+            "integrity-scan", "Video integrity scan", total=1
+        )
+        reporter.update_scope(
+            "integrity-scan", done=0, phase="scanning"
+        )
+        scope = reporter._scopes.state("integrity-scan")
+        assert scope is not None and scope.header_visible
+    finally:
+        reporter.stop()
+
+
+def test_retired_scope_id_is_reopened_by_begin():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope(
+            "integrity-scan", "Audio integrity scan", total=9
+        )
+        reporter.update_scope("integrity-scan", done=9)
+        reporter.end_scope("integrity-scan", phase="done")
+        reporter.retire_finished()
+        reporter.begin_scope(
+            "integrity-scan", "Video integrity scan", total=4
+        )
+        reporter.update_scope(
+            "integrity-scan", done=0, phase="scanning"
+        )
+        scope = reporter._scopes.state("integrity-scan")
+        assert scope is not None
+        assert scope.dismissed is False
+        assert scope.retired is False
+        assert scope.done == 0
+        assert scope.header_visible is True
+    finally:
+        reporter.stop()
+
+
+def test_retire_finished_keeps_running_scope():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s1", "Album", total=4)
+        reporter.end_scope("s1", failed=3, phase="cancelled")
+        reporter.begin_scope("s2", "Next", total=4)
+
+        reporter.retire_finished()
+
+        assert reporter._scopes.state("s1").retired is True
+        alive = reporter._scopes.state("s2")
+        assert alive.retired is False
+        assert alive.dismissed is False
+        assert alive.header_visible is True
     finally:
         reporter.stop()
 
@@ -1966,10 +2208,13 @@ def test_update_task_feeds_scope_progress():
         reporter.stop()
 
 
-def test_scope_value_column_uses_done_field():
+def test_scope_columns_show_percent_then_done_counter():
     from rich.progress import Progress
 
-    from infra.progress_scope import MixedValueColumn
+    from infra.progress_scope import (
+        MixedTimeColumn,
+        MixedValueColumn,
+    )
 
     progress = Progress()
     row = progress.add_task(
@@ -1979,7 +2224,120 @@ def test_scope_value_column_uses_done_field():
         done=3,
         kind="task",
     )
-    plain = MixedValueColumn().render(
-        progress.tasks[row]
-    ).plain
-    assert plain == "3/10"
+    task = progress.tasks[row]
+    assert MixedValueColumn().render(task).plain == "37%"
+    assert MixedTimeColumn().render(task).plain == "3/10"
+
+
+def test_eleven_scopes_reserve_the_summary_row():
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(_TASKS_VISIBLE + 1):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        assert (
+            reporter._scopes.visible_rows()
+            == _TASKS_VISIBLE - 1
+        )
+        row = _task_by_id(
+            reporter, reporter._scopes._summary_row_id
+        )
+        assert row.description == "+ 2 tasks"
+        assert row.total == 10
+        assert row.fields["kind"] == "summary"
+        assert "time_mode" not in row.fields
+    finally:
+        reporter.stop()
+
+
+def test_hidden_failure_shows_in_summary_row():
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(_TASKS_VISIBLE + 1):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        reporter.end_scope(
+            f"s{_TASKS_VISIBLE}", failed=1, phase="failed"
+        )
+        row = _task_by_id(
+            reporter, reporter._scopes._summary_row_id
+        )
+        assert row.description == "+ 2 tasks · 1 failed item"
+    finally:
+        reporter.stop()
+
+
+def test_summary_row_unknown_total_shows_ellipsis():
+    from infra.progress_scope import MixedValueColumn
+
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(_TASKS_VISIBLE):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        reporter.begin_scope("open", "open", total=None)
+        row = _task_by_id(
+            reporter, reporter._scopes._summary_row_id
+        )
+        assert row.total is None
+        assert MixedValueColumn().render(row).plain == "…"
+    finally:
+        reporter.stop()
+
+
+def test_countdown_format_uses_hh_mm_ss():
+    from infra.progress import _format_countdown
+
+    assert _format_countdown(65.0) == "00:01:05"
+    assert _format_countdown(3661.0) == "01:01:01"
+    assert _format_countdown(0.0) == "00:00:00"
+
+
+def test_timed_pause_shows_countdown_badge():
+    from infra import themes as theme
+
+    reporter, _ = _make_reporter()
+    reporter.set_pause_deadline(time.time() + 66)
+    assert reporter._footer_status == "PAUSED"
+    assert (
+        reporter._progress_panel.border_style
+        == theme.BORDER_STYLE_ALERT
+    )
+    # Pin the deadline: the badge floors seconds, so 65.5 s
+    # must read 00:01:05 regardless of clock resolution.
+    reporter._pause_deadline = time.monotonic() + 65.5
+    assert reporter._badge_display() == "00:01:05"
+    reporter.set_pause_deadline(None)
+    assert reporter._badge_display() == ""
+    assert reporter._footer_status == ""
+    assert reporter._progress_panel.border_style == theme.BORDER_STYLE
+
+
+def test_timed_pause_expires_in_the_tick():
+    from infra import themes as theme
+
+    reporter, _ = _make_reporter()
+    reporter.set_pause_deadline(time.time() + 5)
+    reporter._pause_deadline = time.monotonic() - 1.0
+    reporter._tick_pause_blink()
+    assert reporter._badge_display() == ""
+    assert reporter._footer_status == ""
+    assert reporter._progress_panel.border_style == theme.BORDER_STYLE
+
+
+def test_user_pause_wins_over_the_countdown():
+    reporter, _ = _make_reporter()
+    reporter.set_paused(True)
+    reporter.set_pause_deadline(time.time() + 30)
+    assert reporter._badge_display() == "PAUSED"
+    assert reporter._footer_status == "PAUSED"
+
+
+def test_scanning_badge_wins_over_the_countdown():
+    reporter, _ = _make_reporter()
+    reporter.set_pause_deadline(time.time() + 30)
+    reporter.set_scanning(True)
+    assert reporter._badge_display() == "SCANNING"
