@@ -348,6 +348,54 @@ def test_sync_scan_hint_states(tmp_path, mocker):
     )
 
 
+def _resume_server(tmp_path, mocker):
+    server = _server(tmp_path, mocker)
+    server._session_path = str(tmp_path / "session.json")
+    server._executor = mocker.Mock()
+    server._resolve_executor = mocker.Mock()
+    server.progress.set_hotkey_hint.reset_mock()
+    return server
+
+
+def test_resume_from_session_dims_scan_hint(tmp_path, mocker):
+    server = _resume_server(tmp_path, mocker)
+    server.resume_from_session(
+        [
+            {
+                "source_url": "u1",
+                "mode": "audio",
+                "quality": "mp3",
+                "state": "queued",
+            }
+        ]
+    )
+    server.progress.set_hotkey_hint.assert_called_with(
+        "f6", "F6/F7 Audio/Video Scan", dim=True
+    )
+
+
+def test_resume_from_retry_dims_scan_hint(tmp_path, mocker):
+    from core.models import DownloadJob
+
+    server = _resume_server(tmp_path, mocker)
+    job = DownloadJob(url="u", mode=DownloadMode.AUDIO, title="t")
+    server.resume_from_retry([job])
+    server.progress.set_hotkey_hint.assert_called_with(
+        "f6", "F6/F7 Audio/Video Scan", dim=True
+    )
+
+
+def test_retry_batch_dims_scan_hint(tmp_path, mocker):
+    from core.models import DownloadJob
+
+    server = _resume_server(tmp_path, mocker)
+    job = DownloadJob(url="u", mode=DownloadMode.AUDIO, title="t")
+    server._submit_retry_batch([(job, "err")])
+    server.progress.set_hotkey_hint.assert_called_with(
+        "f6", "F6/F7 Audio/Video Scan", dim=True
+    )
+
+
 def test_toggle_scan_warns_when_busy(tmp_path, mocker):
     server = _server(tmp_path, mocker)
     server.scan = mocker.Mock()

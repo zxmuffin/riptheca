@@ -621,6 +621,7 @@ class RipthecaServer:
         with self._all_done_lock:
             self._submit_batch_retry(snapshot)
             self._all_done_notified = False
+        self._sync_scan_hint()
 
     def _log_final_batch_complete(self, failed_total: int) -> None:
         """Announce batch completion, mentioning outstanding failures."""
@@ -1690,6 +1691,7 @@ class RipthecaServer:
                 "Resuming "
                 f"{self._pluralize(resumed, 'task', 'tasks')}",
             )
+        self._sync_scan_hint()
 
     def defer_session_resume(self, tasks) -> None:
         """Hold the resume plan until the retry batch finishes."""
@@ -1746,3 +1748,4 @@ class RipthecaServer:
             None,
             [group],
         )
+        self._sync_scan_hint()

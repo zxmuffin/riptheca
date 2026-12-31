@@ -25,10 +25,10 @@ def _make_reporter() -> tuple[RichReporter, StringIO]:
 
 
 def _task_by_id(reporter: RichReporter, task_id: int):
-    """Row by TaskID: Rich keeps ids, the tasks list is not an index."""
+    """Scope-block row by TaskID: scope rows have their own widget."""
     return next(
         task
-        for task in reporter._progress.tasks
+        for task in reporter._scope_progress.tasks
         if task.id == task_id
     )
 
@@ -171,15 +171,19 @@ def test_update_task_switches_to_running():
         reporter.stop()
 
 
-def test_finish_task_keeps_at_100():
+def test_finish_task_hides_the_lane():
     reporter, _ = _make_reporter()
     try:
         reporter.start_task("t1", "track")
         reporter.update_task("t1", 100.0)
+        row_id = reporter._tasks["t1"]
         reporter.finish_task("t1")
-        assert reporter._task_states["t1"] == "finished"
-        assert reporter._tasks["t1"] is not None
-        assert len(reporter._progress.tasks) >= 1
+        assert "t1" not in reporter._tasks
+        assert "t1" not in reporter._task_states
+        row = next(
+            t for t in reporter._progress.tasks if t.id == row_id
+        )
+        assert row.visible is False
     finally:
         reporter.stop()
 
@@ -200,16 +204,24 @@ def test_trim_tasks_removes_only_finished():
     assert all(tid in reporter._tasks for tid in reporter._task_progress)
 
 
-def test_trim_tasks_keeps_waiting_when_no_finished():
+def test_trim_evicts_waiting_before_running():
     reporter, _ = _make_reporter()
     reporter._tasks = {
         f"t{i}": reporter._progress.add_task("x", total=None)
-        for i in range(6)
+        for i in range(4)
     }
-    reporter._task_states = {f"t{i}": "waiting" for i in range(6)}
-    reporter._task_titles = {f"t{i}": "x" for i in range(6)}
-    reporter._trim_tasks(3)
-    assert len(reporter._tasks) == 6
+    reporter._task_states = {
+        "t0": "waiting",
+        "t1": "running",
+        "t2": "paused",
+        "t3": "waiting",
+    }
+    reporter._task_titles = {f"t{i}": "x" for i in range(4)}
+    reporter._task_started_at = {
+        "t0": 1.0, "t2": 3.0, "t3": 4.0
+    }
+    reporter._trim_tasks(2)
+    assert set(reporter._tasks) == {"t1", "t3"}
 
 
 def test_log_appends_to_info_lines():
@@ -294,7 +306,7 @@ def test_resize_rebuilds_layout(monkeypatch):
             Console, "height", property(lambda self: 15)
         )
         reporter._check_resize()
-        assert reporter._max_lines() == 5
+        assert reporter._max_lines() == 8
         assert reporter._last_height == 15
         assert "t1" in reporter._tasks
     finally:
@@ -356,7 +368,7 @@ def test_progress_title_has_no_hidden_files_suffix():
         reporter.stop()
 
 
-def test_paused_rows_leave_active_counter():
+def test_paused_row_still_counts_as_active():
     reporter, _ = _make_reporter()
     try:
         reporter.set_stats(planned=4, done=0, failed=0)
@@ -365,12 +377,12 @@ def test_paused_rows_leave_active_counter():
         reporter.start_task("waiting", "b")
         reporter.set_paused(True)
         plain = reporter._progress_title().plain
-        assert "1 active" in plain
-        assert "3 queued" in plain
+        assert "2 active" in plain
+        assert "2 queued" in plain
         reporter.finish_task("running")
         plain = reporter._progress_title().plain
-        assert "0 active" in plain
-        assert "4 queued" in plain
+        assert "1 active" in plain
+        assert "3 queued" in plain
     finally:
         reporter.stop()
 
@@ -396,70 +408,96 @@ def test_progress_title_queued_calculation():
         reporter.stop()
 
 
-def test_progress_title_counts_only_running_as_active():
+def test_progress_title_counts_every_row_in_flight():
     reporter, _ = _make_reporter()
     try:
         reporter.set_stats(planned=16, done=0, failed=0)
         for index in range(16):
             reporter.start_task(f"t{index}", f"t{index}")
+        in_flight = len(reporter._task_states)
         plain = reporter._progress_title().plain
-        assert "0 active" in plain
-        assert "16 queued" in plain
-        reporter.update_task("t0", 1.0)
+        assert f"{in_flight} active" in plain
+        assert f"{16 - in_flight} queued" in plain
+        reporter.finish_task(next(iter(reporter._tasks)))
         plain = reporter._progress_title().plain
-        assert "1 active" in plain
-        assert "15 queued" in plain
+        assert f"{in_flight - 1} active" in plain
     finally:
         reporter.stop()
 
 
-def test_finished_row_expires_after_ttl(monkeypatch):
-    import infra.progress as progress_module
-
-    monkeypatch.setattr(
-        progress_module, "_FINISHED_TTL_SECONDS", 0.0
-    )
+def test_finished_row_leaves_the_panel_at_once():
     reporter, _ = _make_reporter()
     try:
         reporter.start_task("t1", "a")
+        row_id = reporter._tasks["t1"]
         reporter.finish_task("t1")
-        reporter.start_task("t2", "b")
         assert "t1" not in reporter._tasks
-        assert "t2" in reporter._tasks
+        row = next(
+            t for t in reporter._progress.tasks if t.id == row_id
+        )
+        assert row.visible is False
     finally:
         reporter.stop()
 
 
-def test_failed_row_survives_ttl(monkeypatch):
-    import infra.progress as progress_module
-
-    monkeypatch.setattr(
-        progress_module, "_FINISHED_TTL_SECONDS", 0.0
-    )
+def test_failed_row_leaves_the_panel_at_once():
     reporter, _ = _make_reporter()
     try:
         reporter.start_task("f1", "a")
         reporter.finish_task("f1", outcome="failed")
-        reporter.start_task("t2", "b")
-        assert "f1" in reporter._tasks
+        assert "f1" not in reporter._tasks
     finally:
         reporter.stop()
 
 
-def test_trim_prefers_done_over_failed(monkeypatch):
-    import infra.progress as progress_module
-
-    monkeypatch.setattr(
-        progress_module, "_FINISHED_TTL_SECONDS", 999.0
-    )
+def test_finish_frees_the_lane_for_the_next_file():
     reporter, _ = _make_reporter()
     try:
-        reporter.start_task("bad", "bad")
-        reporter.finish_task("bad", outcome="failed")
-        for index in range(_TASKS_VISIBLE):
-            reporter.start_task(f"t{index}", "x")
-            reporter.finish_task(f"t{index}")
-        assert "bad" in reporter._tasks
+        reporter.start_task("f1", "a")
+        first = reporter._tasks["f1"]
+        reporter.start_task("f2", "b")
+        second = reporter._tasks["f2"]
+        assert first != second
+        reporter.finish_task("f1")
+        reporter.start_task("f3", "c")
+        assert reporter._tasks["f3"] == first
+    finally:
+        reporter.stop()
+
+
+def test_overflow_row_shows_the_extra_downloads():
+    reporter, _ = _make_reporter()
+    try:
+        # 25-row window: 10 content rows = 5 task rows + 4 lanes + overflow
+        lanes = 4
+        for index in range(lanes + 3):
+            reporter.start_task(f"t{index}", f"t{index}")
+        row = next(
+            t
+            for t in reporter._progress.tasks
+            if t.id == reporter._overflow_row
+        )
+        assert row.visible is True
+        assert row.description == "+ 3 more"
+        assert row.fields["kind"] == "files-more"
+        assert len(reporter._tasks) == lanes
+    finally:
+        reporter.stop()
+
+
+def test_overflow_row_hides_when_the_extra_finishes():
+    reporter, _ = _make_reporter()
+    try:
+        lanes = 4
+        for index in range(lanes + 1):
+            reporter.start_task(f"t{index}", f"t{index}")
+        reporter.finish_task(f"t{lanes}")
+        row = next(
+            t
+            for t in reporter._progress.tasks
+            if t.id == reporter._overflow_row
+        )
+        assert row.visible is False
     finally:
         reporter.stop()
 
@@ -505,22 +543,96 @@ def test_fourth_scope_keeps_a_header_row():
         reporter.stop()
 
 
-def test_ten_scopes_leave_no_file_rows():
+def test_ten_scopes_leave_rows_for_files():
     reporter, _ = _make_reporter()
     try:
-        reporter.start_task("f1", "finished")
-        reporter.finish_task("f1")
+        reporter.start_task("f1", "new")
         for index in range(_TASKS_VISIBLE):
             reporter.begin_scope(
                 f"s{index}", f"s{index}", total=5
             )
-        assert (
-            reporter._scopes.visible_rows() == _TASKS_VISIBLE
-        )
-        assert reporter._scopes._summary_row_id is None
-        assert "f1" not in reporter._tasks
+        assert reporter._scopes.visible_rows() == _TASKS_VISIBLE - 2
+        assert reporter._scopes._summary_row_id is not None
+        assert "f1" in reporter._tasks
     finally:
         reporter.stop()
+
+
+def test_tasks_keep_a_floor_of_five_rows():
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(6):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        for index in range(10):
+            reporter.start_task(
+                f"f{index}", f"track {index}", scope_id="s0"
+            )
+        assert reporter._scopes._header_cap() == 5
+        assert reporter._scopes.visible_rows() == 4
+        assert reporter._scopes._summary_row_id is not None
+        assert reporter._panel_size() == 12
+    finally:
+        reporter.stop()
+
+
+def test_scope_block_renders_above_the_file_block():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s1", "Artist · 10 releases", total=100)
+        reporter.start_task("f1", "track", scope_id="s1")
+        panel = reporter._progress_panel.renderable
+        children = list(panel.renderables)
+        assert children[0] is reporter._scope_progress
+        assert children[1] is reporter._progress
+        assert [
+            t.fields.get("kind")
+            for t in reporter._scope_progress.tasks
+        ] == ["task"]
+        assert [
+            t.fields.get("kind")
+            for t in reporter._progress.tasks
+            if t.visible
+        ] == ["file"]
+    finally:
+        reporter.stop()
+
+
+def test_evicted_file_row_releases_scope_bookkeeping():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s0", "Artist · 10 releases", total=100)
+        for index in range(16):
+            reporter.start_task(
+                f"f{index}", f"track {index}", scope_id="s0"
+            )
+        # live jobs keep their scope entry even without a lane
+        assert len(reporter._scopes._file_scope) == len(
+            reporter._task_states
+        )
+        for index in range(16):
+            reporter.finish_task(f"f{index}")
+        scope = reporter._scopes.state("s0")
+        assert scope is not None and scope.active == 0
+        assert reporter._scopes._file_scope == {}
+    finally:
+        reporter.stop()
+
+
+def test_trim_evicts_oldest_waiting_row_when_nothing_finished():
+    reporter, _ = _make_reporter()
+    reporter._tasks = {
+        f"t{i}": reporter._progress.add_task("x", total=None)
+        for i in range(3)
+    }
+    reporter._task_states = {
+        f"t{i}": "waiting" for i in range(3)
+    }
+    reporter._task_titles = {f"t{i}": "x" for i in range(3)}
+    reporter._task_started_at = {f"t{i}": float(i) for i in range(3)}
+    reporter._trim_tasks(2)
+    assert set(reporter._tasks) == {"t1", "t2"}
 
 
 def test_render_info_text_multiple_lines():
@@ -829,16 +941,18 @@ def test_live_uses_vertical_overflow_crop():
         reporter.stop()
 
 
-def test_rebuild_finished_stays_finished():
+def test_rebuild_keeps_live_lane_rows():
     reporter, _ = _make_reporter()
     try:
         reporter.start_task("t1", "x")
-        reporter.update_task("t1", 100.0)
-        reporter.finish_task("t1")
+        reporter.update_task("t1", 73.0)
         reporter._rebuild_for_resize(reporter._max_lines())
-        task = reporter._progress.tasks[reporter._tasks["t1"]]
-        assert task.started is True
-        assert task.finished is True
+        row = next(
+            t
+            for t in reporter._progress.tasks
+            if t.id == reporter._tasks["t1"]
+        )
+        assert row.visible is True
     finally:
         reporter.stop()
 
@@ -1402,24 +1516,24 @@ def test_initial_info_tuple_style():
 
 
 def test_layout_progress_panel_size():
-    from infra.progress import _PROGRESS_PANEL_SIZE, _TASKS_VISIBLE
+    from infra.progress import _MIN_PANEL, _TASKS_VISIBLE
 
     reporter, _ = _make_reporter()
-    assert reporter._layout["progress"].size == _PROGRESS_PANEL_SIZE
-    assert _PROGRESS_PANEL_SIZE == 12
+    assert reporter._layout["progress"].size == _MIN_PANEL
+    assert _MIN_PANEL == 5
     assert _TASKS_VISIBLE == 10
 
 
 def test_max_lines_includes_progress_panel(monkeypatch):
-    from infra.progress import _FOOTER_HEIGHT, _PROGRESS_PANEL_SIZE
+    from infra.progress import _FOOTER_HEIGHT, _MIN_PANEL
 
     reporter, _ = _make_reporter()
     monkeypatch.setattr(Console, "height", property(lambda self: 24))
     assert (
         reporter._max_lines()
-        == 24 - _PROGRESS_PANEL_SIZE - _FOOTER_HEIGHT - 2
+        == 24 - _MIN_PANEL - _FOOTER_HEIGHT - 2
     )
-    assert reporter._max_lines() == 9
+    assert reporter._max_lines() == 16
 
     monkeypatch.setattr(Console, "height", property(lambda self: 12))
     assert reporter._max_lines() == 5
@@ -1431,6 +1545,64 @@ def test_max_tasks_constant():
     reporter, _ = _make_reporter()
     assert reporter._max_tasks() == _TASKS_VISIBLE
     assert _TASKS_VISIBLE == 10
+
+
+def test_panel_size_follows_the_content(monkeypatch):
+    reporter, _ = _make_reporter()
+    try:
+        assert reporter._panel_size() == 5
+        for index in range(3):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        reporter.start_task("f1", "track", scope_id="s0")
+        assert reporter._panel_size() == 6
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 40)
+        )
+        assert reporter._max_tasks() == 18
+        assert reporter._panel_size() == 6
+    finally:
+        reporter.stop()
+
+
+def test_panel_never_starves_the_info_block(monkeypatch):
+    from infra.progress import MIN_BLOCK_LINES
+
+    reporter, _ = _make_reporter()
+    try:
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 14)
+        )
+        for index in range(5):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        for index in range(5):
+            reporter.start_task(
+                f"f{index}", f"f{index}", scope_id="s0"
+            )
+        assert reporter._panel_size() == 7
+        assert reporter._max_lines() == MIN_BLOCK_LINES
+    finally:
+        reporter.stop()
+
+
+def test_resize_grows_the_row_quota(monkeypatch):
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s0", "Artist · 10 releases", total=100)
+        reporter.start_task("f1", "track", scope_id="s0")
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 40)
+        )
+        reporter._last_resize_check = 0.0
+        reporter._check_resize()
+        assert reporter._max_tasks() == 18
+        assert reporter._scopes._header_cap() == 17
+        assert "f1" in reporter._tasks
+    finally:
+        reporter.stop()
 
 
 def test_start_task_trims_finished_at_limit():
@@ -1734,22 +1906,22 @@ def test_start_listener_noop_without_msvcrt(monkeypatch):
     assert reporter._listener_active is False
 
 
-def test_set_paused_marks_only_waiting_tasks():
+def test_pause_does_not_mark_downloading_rows_paused():
     reporter, _ = _make_reporter()
     reporter.start_task("running", "a")
     reporter.update_task("running", 25.0)
     reporter.start_task("waiting", "b")
     reporter.set_paused(True)
     assert reporter._task_states["running"] == "running"
-    assert reporter._task_states["waiting"] == "paused"
+    assert reporter._task_states["waiting"] == "waiting"
     waiting = reporter._progress.tasks[
         reporter._tasks["waiting"]
     ]
-    assert waiting.fields.get("paused") is True
+    assert not waiting.fields.get("paused")
     assert reporter._footer_status == "PAUSED"
 
 
-def test_resume_returns_paused_tasks_to_waiting():
+def test_resume_keeps_rows_waiting():
     reporter, _ = _make_reporter()
     reporter.start_task("waiting", "b")
     reporter.set_paused(True)
@@ -1758,7 +1930,7 @@ def test_resume_returns_paused_tasks_to_waiting():
     task = reporter._progress.tasks[
         reporter._tasks["waiting"]
     ]
-    assert task.fields.get("paused") is False
+    assert not task.fields.get("paused")
     reporter.update_task("waiting", 5.0)
     assert reporter._task_states["waiting"] == "running"
     assert reporter._footer_status == ""
@@ -1789,6 +1961,86 @@ def test_pause_blink_toggles_badge_style():
     assert reporter._blink_on is True
 
 
+def test_pause_does_not_freeze_the_bar_clock():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s0", "Artist · 10 releases", total=100)
+        reporter.start_task("f1", "downloading", scope_id="s0")
+        row = reporter._progress.tasks[0]
+        reporter.set_paused(True)
+        first = row.get_time()
+        time.sleep(0.02)
+        assert row.get_time() > first
+    finally:
+        reporter.stop()
+
+
+def test_keeper_tick_runs_with_no_finished_rows():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s0", "Artist · 10 releases", total=100)
+        reporter.start_task("f1", "done file", scope_id="s0")
+        reporter.set_paused(True)
+        reporter.finish_task("f1")
+        assert "f1" not in reporter._tasks
+        reporter._keeper_tick()
+        assert "f1" not in reporter._tasks
+    finally:
+        reporter.stop()
+
+
+def test_keeper_tick_relayouts_after_a_shrink(monkeypatch):
+    from infra.progress import MIN_BLOCK_LINES
+
+    reporter, _ = _make_reporter()
+    try:
+        reporter.start_task("t1", "track")
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 20)
+        )
+        reporter._last_resize_check = 0.0
+        reporter._keeper_tick()
+        size = reporter._layout["progress"].size
+        assert size == reporter._panel_size() == 5
+        assert reporter._max_lines() >= MIN_BLOCK_LINES
+    finally:
+        reporter.stop()
+
+
+def test_headers_expand_while_rows_are_free():
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(9):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        assert reporter._scopes.visible_rows() == 9
+        assert reporter._scopes._summary_row_id is None
+        assert reporter._panel_size() == 11
+    finally:
+        reporter.stop()
+
+
+def test_panel_never_grows_past_half_the_window(monkeypatch):
+    reporter, _ = _make_reporter()
+    try:
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 30)
+        )
+        for index in range(20):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        for index in range(12):
+            reporter.start_task(
+                f"f{index}", f"f{index}", scope_id="s0"
+            )
+        assert reporter._panel_size() == 15
+        assert reporter._scopes._summary_row_id is not None
+    finally:
+        reporter.stop()
+
+
 def test_alert_hint_uses_yellow_styles():
     from infra import themes as theme
 
@@ -1804,21 +2056,21 @@ def test_alert_hint_uses_yellow_styles():
     assert key_span.style == theme.FOOTER_KEY_STYLE_ALERT
 
 
-def test_start_task_while_paused_is_paused():
+def test_start_task_while_paused_stays_waiting():
     reporter, _ = _make_reporter()
     reporter.set_paused(True)
     reporter.start_task("t1", "a")
-    assert reporter._task_states["t1"] == "paused"
+    assert reporter._task_states["t1"] == "waiting"
 
 
-def test_update_task_resumes_paused_task():
+def test_update_task_after_paused_start_turns_running():
     reporter, _ = _make_reporter()
     reporter.set_paused(True)
     reporter.start_task("t1", "a")
     reporter.update_task("t1", 10.0)
     assert reporter._task_states["t1"] == "running"
     task = reporter._progress.tasks[reporter._tasks["t1"]]
-    assert task.fields.get("paused") is False
+    assert not task.fields.get("paused")
 
 
 def test_set_hotkey_hint_replaces_footer_text():
@@ -1988,7 +2240,7 @@ def test_scope_header_tracks_done_and_total():
         reporter.update_scope("s1", done=137, failed=2)
         scope = reporter._scopes.state("s1")
         assert scope is not None and scope.header_visible
-        task = reporter._progress.tasks[scope.row_id]
+        task = reporter._scope_progress.tasks[scope.row_id]
         assert task.total == 300
         assert task.completed == 137
         assert task.fields["kind"] == "task"
@@ -2023,10 +2275,7 @@ def test_failed_file_outcome_tracks_scope_active():
         scope = reporter._scopes.state("s3")
         assert scope is not None and scope.active == 1
         reporter.finish_task("f1", outcome="failed")
-        task = reporter._progress.tasks[
-            reporter._tasks["f1"]
-        ]
-        assert task.fields["outcome"] == "failed"
+        assert "f1" not in reporter._tasks
         assert scope.active == 0
         assert reporter._scopes.for_file("f1") is None
     finally:
@@ -2198,7 +2447,7 @@ def test_update_task_feeds_scope_progress():
         scope = reporter._scopes.state("s1")
         assert scope is not None
         assert scope.active_pct["f1"] == 50.0
-        task = reporter._progress.tasks[scope.row_id]
+        task = reporter._scope_progress.tasks[scope.row_id]
         assert task.completed == 0.5
         assert task.fields["done"] == 0
         reporter.update_task("f1", 5.0)
@@ -2236,15 +2485,13 @@ def test_eleven_scopes_reserve_the_summary_row():
             reporter.begin_scope(
                 f"s{index}", f"s{index}", total=5
             )
-        assert (
-            reporter._scopes.visible_rows()
-            == _TASKS_VISIBLE - 1
-        )
+        hidden = _TASKS_VISIBLE + 1 - (_TASKS_VISIBLE - 1)
+        assert reporter._scopes.visible_rows() == _TASKS_VISIBLE - 1
         row = _task_by_id(
             reporter, reporter._scopes._summary_row_id
         )
-        assert row.description == "+ 2 tasks"
-        assert row.total == 10
+        assert row.description == f"+ {hidden} tasks"
+        assert row.total == hidden * 5
         assert row.fields["kind"] == "summary"
         assert "time_mode" not in row.fields
     finally:
@@ -2261,10 +2508,14 @@ def test_hidden_failure_shows_in_summary_row():
         reporter.end_scope(
             f"s{_TASKS_VISIBLE}", failed=1, phase="failed"
         )
+        hidden = _TASKS_VISIBLE + 1 - (_TASKS_VISIBLE - 1)
         row = _task_by_id(
             reporter, reporter._scopes._summary_row_id
         )
-        assert row.description == "+ 2 tasks · 1 failed item"
+        assert (
+            row.description
+            == f"+ {hidden} tasks · 1 failed item"
+        )
     finally:
         reporter.stop()
 
@@ -2341,3 +2592,189 @@ def test_scanning_badge_wins_over_the_countdown():
     reporter.set_pause_deadline(time.time() + 30)
     reporter.set_scanning(True)
     assert reporter._badge_display() == "SCANNING"
+
+
+def test_marker_column_has_a_fixed_width():
+    reporter, _ = _make_reporter()
+    column = reporter._scope_progress.columns[0].get_table_column()
+    assert (column.min_width, column.max_width) == (4, 4)
+    assert column.justify == "right"
+
+
+def test_value_columns_are_right_aligned():
+    reporter, _ = _make_reporter()
+    value = reporter._progress.columns[5].get_table_column()
+    timer = reporter._progress.columns[6].get_table_column()
+    assert value.justify == "right"
+    assert timer.justify == "right"
+
+
+def test_reused_lane_returns_to_the_fetching_state():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.start_task("a", "A")
+        reporter.update_task("a", 42.0)
+        reporter.finish_task("a")
+        reporter.start_task("b", "B")
+        row = reporter._progress.tasks[reporter._tasks["b"]]
+        assert row.total is None
+        assert row.finished is False
+        assert row.completed == 0
+        reporter.update_task("b", 5.0)
+        assert row.total == 100
+    finally:
+        reporter.stop()
+
+
+def test_zero_percent_update_keeps_the_fetching_state():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.start_task("b", "B")
+        reporter.update_task("b", 0.0)
+        row = reporter._progress.tasks[reporter._tasks["b"]]
+        assert row.total is None
+        assert reporter._task_states["b"] == "waiting"
+    finally:
+        reporter.stop()
+
+
+def test_summary_row_stays_after_the_visible_headers():
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(_TASKS_VISIBLE + 1):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        reporter.start_task("f1", "t", scope_id="s0")
+        reporter.start_task("f2", "t", scope_id="s0")
+        reporter.finish_task("f1")
+        reporter.finish_task("f2")
+        visible = [
+            task.id
+            for task in reporter._scope_progress.tasks
+            if task.visible
+        ]
+        assert visible[-1] == reporter._scopes._summary_row_id
+    finally:
+        reporter.stop()
+
+
+def test_header_window_reserves_the_concurrency_slots():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.set_concurrency_provider(lambda: 4)
+        for index in range(10):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        reporter.start_task("f1", "t", scope_id="s0")
+        assert reporter._scopes._header_cap() == 6
+        reporter.finish_task("f1")
+        assert reporter._scopes._header_cap() == 10
+    finally:
+        reporter.stop()
+
+
+def test_tasks_keep_their_floor_on_high_pacing(monkeypatch):
+    reporter, _ = _make_reporter()
+    try:
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 20)
+        )
+        reporter.set_concurrency_provider(lambda: 12)
+        for index in range(10):
+            reporter.begin_scope(
+                f"s{index}", f"s{index}", total=5
+            )
+        for index in range(12):
+            reporter.start_task(
+                f"f{index}", f"f{index}", scope_id="s0"
+            )
+        assert reporter._scopes._header_cap() == 5
+        assert reporter._scopes.visible_rows() == 4
+        assert reporter._panel_size() == 10
+    finally:
+        reporter.stop()
+
+
+def test_spinner_only_on_rows_holding_slots():
+    reporter, _ = _make_reporter()
+    try:
+        reporter.begin_scope("s0", "Artist · 10 releases", total=100)
+        reporter.begin_scope("s1", "Artist · 5 releases", total=50)
+        reporter.start_task("f1", "track", scope_id="s0")
+        column = reporter._scope_progress.columns[3]
+        busy = _task_by_id(
+            reporter, reporter._scopes.state("s0").row_id
+        )
+        idle = _task_by_id(
+            reporter, reporter._scopes.state("s1").row_id
+        )
+        assert column.render(idle).plain.strip() == ""
+        assert column.render(busy).plain in ("-", "\\", "|", "/")
+        file_row = reporter._progress.tasks[reporter._tasks["f1"]]
+        assert column.render(file_row).plain in (
+            "-", "\\", "|", "/"
+        )
+    finally:
+        reporter.stop()
+
+
+def test_overflow_row_trails_the_file_lanes():
+    reporter, _ = _make_reporter()
+    try:
+        for index in range(6):
+            reporter.start_task(f"f{index}", f"f{index}")
+        visible = [
+            task.id
+            for task in reporter._progress.tasks
+            if task.visible
+        ]
+        assert visible[-1] == reporter._overflow_row
+    finally:
+        reporter.stop()
+
+
+def test_every_active_download_gets_a_row_when_it_fits(monkeypatch):
+    reporter, _ = _make_reporter()
+    try:
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 28)
+        )
+        reporter.set_concurrency_provider(lambda: 6)
+        reporter.begin_scope("s0", "Artist · 10 releases", total=100)
+        for index in range(6):
+            reporter.start_task(
+                f"f{index}", f"f{index}", scope_id="s0"
+            )
+        row = next(
+            t
+            for t in reporter._progress.tasks
+            if t.id == reporter._overflow_row
+        )
+        assert len(reporter._tasks) == 6
+        assert row.visible is False
+    finally:
+        reporter.stop()
+
+
+def test_overflow_tasks_are_seated_when_a_lane_frees_up(monkeypatch):
+    reporter, _ = _make_reporter()
+    try:
+        reporter.set_concurrency_provider(lambda: 6)
+        for index in range(6):
+            reporter.start_task(f"f{index}", f"f{index}")
+        assert len(reporter._tasks) == 4
+        monkeypatch.setattr(
+            Console, "height", property(lambda self: 28)
+        )
+        reporter._update_progress_title()
+        row = next(
+            t
+            for t in reporter._progress.tasks
+            if t.id == reporter._overflow_row
+        )
+        assert len(reporter._tasks) == 6
+        assert row.visible is False
+    finally:
+        reporter.stop()

@@ -51,6 +51,10 @@ logger = logging.getLogger(__name__)
 _STALL_STARTUP_SECONDS = 60.0
 _STALL_POSTPROCESS_SECONDS = 900.0
 _STALL_POLL_SECONDS = 2.0
+# Diagnostics only: a job that cannot get a gate slot keeps its progress
+# row at total=None, which the panel renders as the pulsing "fetching"
+# bar. Logged at DEBUG when the wait is long enough to be visible.
+_GATE_WAIT_LOG_SECONDS = 3.0
 _POSTPROCESS_MARKERS = (
     "[Merger]",
     "[VideoConvertor]",
@@ -777,7 +781,6 @@ class YTDLPDownloader(IDownloader):
         started = time.monotonic()
         try:
             for attempt in range(attempts + 1):
-                progress_reporter.start_task(task_id, job.title)
                 if self._stop_event.is_set():
                     raise _CancelledError("Download cancelled")
                 try:
@@ -850,7 +853,14 @@ class YTDLPDownloader(IDownloader):
         *,
         force_overwrite: bool = False,
     ) -> str:
-        """Perform a single yt-dlp invocation; no task lifecycle here."""
+        """Run one yt-dlp invocation; the progress row appears at the slot.
+
+        The row is created only once the download gate is held: a job
+        that merely waits for a slot must not show a pulsing
+        "fetching" bar. Retry and finish bookkeeping stays in
+        ``download``.
+        """
+        gate_wait_started = time.monotonic()
         self._gate.wait(self._stop_event)
         out_dir = Path(job.output_dir) if job.output_dir else Path.cwd()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -878,6 +888,17 @@ class YTDLPDownloader(IDownloader):
         recent_lines = deque(maxlen=_RECENT_LINES_MAXLEN)
         try:
             with self._gate.slot(self._stop_event):
+                progress_reporter.start_task(task_id, job.title)
+                waited = time.monotonic() - gate_wait_started
+                if waited >= _GATE_WAIT_LOG_SECONDS:
+                    logger.debug(
+                        "[%s] waited %.1fs for a download slot "
+                        "(in_use=%s limit=%s)",
+                        tag,
+                        waited,
+                        self._gate.in_use(),
+                        self._gate.limit(),
+                    )
                 self._announce_resume(progress_reporter)
                 args = (
                     [self.ytdlp_path]

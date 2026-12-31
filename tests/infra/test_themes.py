@@ -8,6 +8,7 @@ from infra import themes
 PALETTE_NAMES = (
     "BASE1", "BASE2", "BASE3", "BASE4",
     "YELLOW", "ORANGE", "RED", "MAGENTA", "BLUE", "CYAN", "GREEN",
+    "LIME", "JADE", "INDIGO", "VIOLET", "PINK",
 )
 
 
@@ -77,3 +78,12 @@ def test_semantic_roles_have_no_hex_literals():
             assert literal in palette, (
                 f"{name} hardcodes {literal}; use a PALETTE name"
             )
+
+
+def test_marker_palette_has_twelve_distinct_colors():
+    styles = themes.TASK_MARKER_STYLES
+    assert len(styles) == 12
+    assert len(set(styles)) == 12
+    assert set(styles) <= {
+        getattr(themes, name) for name in PALETTE_NAMES
+    }

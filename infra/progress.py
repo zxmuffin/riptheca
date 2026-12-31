@@ -34,7 +34,7 @@ from infra.rich_widgets import (
     StyledTaskProgressColumn as _StyledTaskProgressColumn,
     StyledTimeRemainingColumn as _StyledTimeRemainingColumn,
 )
-from infra.riptheca_logging import CONSOLE_LOGGER_NAME
+from infra.riptheca_logging import CONSOLE_LOGGER_NAME, get_logger
 from infra.version import APP_NAME
 from infra.windows_notify import (
     flash_taskbar,
@@ -50,8 +50,9 @@ except ImportError:  # pragma: no cover - non-Windows
     _msvcrt = None
 
 MIN_BLOCK_LINES = 5
-_PROGRESS_PANEL_SIZE = 12
-_TASKS_VISIBLE = _PROGRESS_PANEL_SIZE - 2
+_MIN_PANEL = 5
+MIN_VISIBLE_TASKS = 5
+_TASKS_VISIBLE = 10
 # Styles are read dynamically via theme.X (BP26) — no module-level aliases.
 RESIZE_CHECK_INTERVAL = 1.0
 _FINISHED_TTL_SECONDS = 6.0
@@ -78,6 +79,10 @@ _FKEY_SCANCODES = {
 _PROMPT_TOKENS = frozenset(
     {"enter", "esc", "ctrl-c"}
 )
+
+# Diagnostics only: the row budget is the suspect behind rows that never
+# leave the "fetching" pulse. Written at DEBUG, i.e. only with debug=true.
+_logger = get_logger("progress")
 
 
 def _format_countdown(seconds: float) -> str:
@@ -161,6 +166,10 @@ class RichReporter(IProgressReporter):
         self._task_outcome: dict[str, str] = {}
         self._task_finished_at: dict[str, float] = {}
         self._task_started_at: dict[str, float] = {}
+        self._lane_rows: list[int] = []
+        self._lane_owner: dict[int, str] = {}
+        self._overflow_row: int | None = None
+        self._concurrency: Callable[[], int] = lambda: 1
         self._scopes = ScopeRegistry(
             clock=self._clock, row_budget=_TASKS_VISIBLE
         )
@@ -213,22 +222,177 @@ class RichReporter(IProgressReporter):
     ) -> None:
         """Forward the live download limit to the scope ETA."""
         with self._lock:
+            self._concurrency = provider
             self._scopes.set_concurrency_provider(provider)
 
     def _footer_visible(self) -> bool:
         height = self._console.height or 24
         return height >= _FOOTER_MIN_HEIGHT
 
+    def _panel_bounds(self) -> tuple[int, int]:
+        """(cap, content rows) the window grants the progress panel."""
+        height = self._console.height or 24
+        footer = _FOOTER_HEIGHT if self._footer_visible() else 0
+        cap = max(
+            _MIN_PANEL,
+            min(height // 2, height - footer - MIN_BLOCK_LINES - 2),
+        )
+        return cap, max(1, cap - 2)
+
+    def _layout_plan(self) -> tuple[int, int, int]:
+        """(panel height, header budget, lane capacity) for content."""
+        cap, rows = self._panel_bounds()
+        pending = len(self._task_states)
+        live = len(self._tasks)
+        overflow = 1 if pending > live else 0
+        drawn = live + overflow
+        # Task rows keep a floor: at a short window the download
+        # budget would otherwise swallow every header. One slot
+        # stays for `+ N more`, so the block never overflows.
+        keep_tasks = min(MIN_VISIBLE_TASKS, max(1, rows - 1))
+        slots = max(1, rows - keep_tasks)
+        # Window-only pool: rows are never removed from the widget,
+        # so ids stay list indices and `+ N more` can be created
+        # once, after the last lane. One slot is always kept for
+        # it, so the block never overflows the panel.
+        lanes = max(1, slots - 1)
+        # Reserve file rows for the whole download budget: the live
+        # count flaps with every finished file and would otherwise
+        # collapse and restore headers, making `+ N tasks` blink.
+        reserved = min(self._concurrency(), slots) if pending else 0
+        files = min(max(drawn, reserved), slots)
+        header_budget = max(keep_tasks, rows - files)
+        headers = self._scopes.projected_rows(header_budget)
+        panel = max(_MIN_PANEL, min(headers + drawn + 2, cap))
+        return panel, header_budget, lanes
+
+    def _lane_capacity(self) -> int:
+        return self._layout_plan()[2]
+
+    def _panel_size(self) -> int:
+        """Progress panel height: its content, capped by the window."""
+        return self._layout_plan()[0]
+
     def _max_lines(self) -> int:
         height = self._console.height or 24
         footer = _FOOTER_HEIGHT if self._footer_visible() else 0
         return max(
             MIN_BLOCK_LINES,
-            height - _PROGRESS_PANEL_SIZE - footer - 2,
+            height - self._panel_size() - footer - 2,
         )
 
     def _max_tasks(self) -> int:
-        return _TASKS_VISIBLE
+        """Content rows the panel may hold, headers included."""
+        return self._panel_bounds()[1]
+
+    def _ensure_lanes(self) -> None:
+        """Permanent hidden rows: file lanes plus the overflow row."""
+        capacity = self._lane_capacity()
+        while len(self._lane_rows) < capacity:
+            self._lane_rows.append(
+                self._progress.add_task("", visible=False)
+            )
+        if self._overflow_row is None:
+            self._overflow_row = self._progress.add_task(
+                "", visible=False
+            )
+
+    def _refresh_overflow(self) -> None:
+        """Show `+ N more` when live downloads outnumber the lanes."""
+        if self._overflow_row is None:
+            return
+        extra = [
+            task_id
+            for task_id in self._task_states
+            if task_id not in self._tasks
+        ]
+        if not extra:
+            self._progress.update(self._overflow_row, visible=False)
+            return
+        percent = sum(
+            self._task_progress.get(task_id, 0.0)
+            for task_id in extra
+        )
+        self._progress.update(
+            self._overflow_row,
+            description=f"+ {len(extra)} more",
+            total=len(extra),
+            completed=percent / 100.0,
+            visible=True,
+            kind="files-more",
+            marker=Text(""),
+        )
+
+    def _free_lane(self) -> int | None:
+        """Lowest free lane inside the current cap, or None."""
+        self._ensure_lanes()
+        limit = min(len(self._lane_rows), self._lane_capacity())
+        for index in range(limit):
+            if index not in self._lane_owner:
+                return index
+        return None
+
+    def _seat_overflow_tasks(self) -> None:
+        """Give a free lane to a task that missed one at start."""
+        for task_id, state in list(self._task_states.items()):
+            if task_id in self._tasks:
+                continue
+            lane = self._free_lane()
+            if lane is None:
+                return
+            self._seat_row(task_id, state, lane)
+
+    def _seat_row(self, task_id: str, state: str, lane: int) -> None:
+        """Bind a pending task to a lane row and restore its look."""
+        prog_id = self._lane_rows[lane]
+        self._lane_owner[lane] = task_id
+        title = self._task_titles.get(task_id, "task")
+        scoped = self._scopes.for_file(task_id) is not None
+        display = f"  {title}" if scoped else title
+        completed = self._task_progress.get(task_id, 0.0)
+        if state in ("waiting", "paused") or completed <= 0.0:
+            self._progress.update(
+                prog_id,
+                description=display,
+                total=None,
+                completed=0,
+                visible=True,
+                paused=False,
+            )
+            self._reset_lane_row(prog_id)
+        else:
+            self._progress.update(
+                prog_id,
+                description=display,
+                total=100,
+                completed=completed,
+                visible=True,
+                paused=False,
+            )
+        self._tasks[task_id] = prog_id
+        self._scopes.restore_file(
+            self._progress, task_id, prog_id
+        )
+        self._task_states[task_id] = state
+
+    def _release_lane(self, task_id: str) -> None:
+        for index, owner in list(self._lane_owner.items()):
+            if owner == task_id:
+                del self._lane_owner[index]
+
+    def _reset_lane_row(self, prog_id: int) -> None:
+        """Return a pooled row to the fetching state.
+
+        Rich reads ``update(total=None)`` as "keep" and clears
+        ``finished_time`` only when the total changes, so a lane
+        reused by the next download would keep the previous 100%
+        total and look finished: blank spinner, dead bar.
+        """
+        row = self._progress.tasks[prog_id]
+        row.total = None
+        row.completed = 0
+        row.finished_time = None
+        row.finished_speed = None
 
     def _tick(self) -> None:
         """Lazy housekeeping: expire rows, then react to resizes."""
@@ -239,7 +403,15 @@ class RichReporter(IProgressReporter):
         """Remove one file row and every dict that shadows it."""
         prog_id = self._tasks.pop(task_id, None)
         if prog_id is not None:
-            self._progress.remove_task(prog_id)
+            self._release_lane(task_id)
+            self._progress.update(prog_id, visible=False)
+            # The row is gone: release the scope bookkeeping too, or
+            # the scope keeps the file in flight forever.
+            self._scopes.finish_file(
+                self._scope_progress,
+                task_id,
+                self._task_outcome.get(task_id, "done"),
+            )
         self._task_states.pop(task_id, None)
         self._task_titles.pop(task_id, None)
         self._task_progress.pop(task_id, None)
@@ -427,17 +599,10 @@ class RichReporter(IProgressReporter):
         with self._lock:
             self._paused = bool(paused)
             self._track_pause(self._paused)
-            for task_id, state in list(self._task_states.items()):
-                prog_id = self._tasks.get(task_id)
-                if prog_id is None:
-                    continue
-                if paused and state == "waiting":
-                    self._task_states[task_id] = "paused"
-                    self._progress.update(prog_id, paused=True)
-                elif not paused and state == "paused":
-                    self._task_states[task_id] = "waiting"
-                    self._progress.update(prog_id, paused=False)
-            self._scopes.set_paused(self._progress, self._paused)
+            # File rows are never marked paused: a row exists only while
+            # its job holds a download slot, and a paused gate lets the
+            # in-flight downloads finish — their rows keep moving.
+            self._scopes.set_paused(self._scope_progress, self._paused)
             self._footer_status = self._badge_text()
             self._apply_border_style()
             self._blink_on = True
@@ -662,10 +827,13 @@ class RichReporter(IProgressReporter):
         return False
 
     def _progress_title(self) -> Text:
+        # A file row is created at the download slot, so every row
+        # that is not finished owns a live slot: `waiting` (no
+        # progress event yet) and `paused` count as active.
         active = sum(
             1
             for s in self._task_states.values()
-            if s == "running"
+            if s != "finished"
         )
         done = self._completed_stats
         failed = self._failed_stats
@@ -732,44 +900,40 @@ class RichReporter(IProgressReporter):
             border_style=theme.BORDER_STYLE,
             padding=(0, 1),
         )
-        self._progress = Progress(
-            TextColumn(
-                "[progress.description]{task.description}",
-                style=theme.TEXT_COLUMN_STYLE,
-                table_column=Column(
-                    min_width=20,
-                    no_wrap=True,
-                    overflow="ellipsis",
-                    style=theme.PANEL_BG_STYLE,
-                ),
-            ),
-            TextColumn(" │ ", style=theme.SEPARATOR_STYLE),
-            _PausedSpinnerColumn(
-                spinner_name="line",
-                style=theme.SPINNER_STYLE,
-                finished_text=" ",
-                table_column=Column(style=theme.PANEL_BG_STYLE),
-            ),
-            _StyledBarColumn(
-                table_column=Column(style=theme.PANEL_BG_STYLE),
-            ),
-            _StyledTaskProgressColumn(
-                table_column=Column(style=theme.PANEL_BG_STYLE)
-            ),
-            _StyledTimeRemainingColumn(
-                table_column=Column(style=theme.PANEL_BG_STYLE)
-            ),
+        # Two widgets, rendered top to bottom: the scope block can
+        # never be pushed off the panel by file rows. Wall clock on
+        # purpose — `_clock` freezes on pause and would freeze the
+        # bar pulse of a download that is still finishing.
+        self._scope_progress = Progress(
+            *build_scoped_columns(),
             console=self._console,
             transient=False,
             auto_refresh=False,
             expand=True,
-            get_time=self._clock,
+            get_time=time.monotonic,
         )
-        self._progress.columns = build_scoped_columns()
-        self._scopes.rebuild(self._progress)
+        self._progress = Progress(
+            *build_scoped_columns(),
+            console=self._console,
+            transient=False,
+            auto_refresh=False,
+            expand=True,
+            get_time=time.monotonic,
+        )
+        self._lane_rows = []
+        self._lane_owner = {}
+        self._overflow_row = None
+        panel, header_budget, _ = self._layout_plan()
+        self._ensure_lanes()
+        self._scopes.set_row_budget(header_budget)
+        self._scopes.rebuild(self._scope_progress)
         self._placeholder_text = Text("")
         self._progress_panel = Panel(
-            Group(self._progress, self._placeholder_text),
+            Group(
+                self._scope_progress,
+                self._progress,
+                self._placeholder_text,
+            ),
             title=self._progress_title(),
             style=theme.PANEL_BG_STYLE,
             border_style=(
@@ -784,10 +948,11 @@ class RichReporter(IProgressReporter):
         self._layout = Layout()
         self._layout.split_column(
             Layout(name="info", ratio=1),
-            Layout(name="progress", size=_PROGRESS_PANEL_SIZE),
+            Layout(name="progress", size=panel),
         )
         self._layout["info"].update(self._info_panel)
         self._layout["progress"].update(self._progress_panel)
+        self._applied_layout = (panel, header_budget, len(self._lane_rows))
         # Footer is full-bleed and borderless: a bare Table in its own
         # row. Rich 15 raises on Panel(box=None), and any real box would
         # consume the single reserved row.
@@ -815,14 +980,38 @@ class RichReporter(IProgressReporter):
             self._layout["info"].update(self._info_panel)
             self._live.update(self._root, refresh=True)
 
+    def _apply_layout(self) -> None:
+        """Fit the panel to its content; no widget rebuilds."""
+        self._seat_overflow_tasks()
+        self._refresh_overflow()
+        panel, header_budget, lanes = self._layout_plan()
+        if (panel, header_budget, lanes) == self._applied_layout:
+            return
+        self._applied_layout = (panel, header_budget, lanes)
+        self._ensure_lanes()
+        self._refresh_overflow()
+        self._scopes.set_row_budget(header_budget)
+        self._scopes.refresh_window(self._scope_progress)
+        self._layout["progress"].size = panel
+        self._info_lines = deque(
+            self._info_lines, maxlen=self._max_lines()
+        )
+
     def _update_progress_title(self) -> None:
         self._progress_panel.title = self._progress_title()
-        self._trim_tasks(self._max_tasks())
         self._placeholder_text.plain = ""
+        # Layout first: `occupied_rows` must reflect the new header
+        # budget, or the trim evicts rows the plan just made room for.
+        self._apply_layout()
+        self._trim_tasks(self._max_tasks())
         if self._started:
             self._layout["progress"].update(self._progress_panel)
 
     def _check_resize(self) -> None:
+        """Event-path hook; the keeper calls `_sync_layout` itself."""
+        self._sync_layout()
+
+    def _sync_layout(self) -> None:
         now = time.monotonic()
         if now - self._last_resize_check < RESIZE_CHECK_INTERVAL:
             return
@@ -842,16 +1031,50 @@ class RichReporter(IProgressReporter):
         self._trim_tasks(self._max_tasks())
         self._rebuild_for_resize(new_max)
 
+    def _row_state_counts(self) -> dict[str, int]:
+        """How many file rows sit in each lifecycle state (diagnostics)."""
+        counts: dict[str, int] = {}
+        for state in self._task_states.values():
+            counts[state] = counts.get(state, 0) + 1
+        return counts
+
     def _trim_tasks(self, limit: int) -> None:
-        """Evict finished rows, done before cancelled, then failed."""
+        """Evict finished rows, then the oldest queued one; never a live row."""
         file_limit = max(
             0, limit - self._scopes.occupied_rows()
         )
         while len(self._tasks) > file_limit:
             order = self._eviction_order()
             if not order:
+                order = self._queued_eviction_order()
+            if not order:
+                _logger.debug(
+                    "row budget stuck: %d file rows > limit %d "
+                    "(limit=%d, header rows=%d, states=%s)",
+                    len(self._tasks),
+                    file_limit,
+                    limit,
+                    self._scopes.occupied_rows(),
+                    self._row_state_counts(),
+                )
                 break
             self._drop_task(order[0])
+
+    def _queued_eviction_order(self) -> list[str]:
+        """Rows that never reached a slot, oldest first.
+
+        Only ``waiting``/``paused`` rows qualify: a ``running`` row is
+        a live download and keeps its row.
+        """
+        queued = [
+            task_id
+            for task_id, state in self._task_states.items()
+            if state in ("waiting", "paused")
+        ]
+        return sorted(
+            queued,
+            key=lambda task_id: self._task_started_at.get(task_id, 0.0),
+        )
 
     def _restore_tasks_from(
         self,
@@ -866,21 +1089,38 @@ class RichReporter(IProgressReporter):
             completed = old_progress.get(task_id, 0.0)
             scoped = self._scopes.for_file(task_id) is not None
             display = f"  {title}" if scoped else title
+            lane = self._free_lane()
+            if lane is None:
+                # No lane left: keep the task so `+ N more` counts it.
+                self._task_states[task_id] = state
+                self._task_titles[task_id] = title
+                self._task_progress[task_id] = completed
+                continue
+            new_id = self._lane_rows[lane]
+            self._lane_owner[lane] = task_id
             if state == "waiting":
-                new_id = self._progress.add_task(display, total=None)
-            elif state == "finished":
-                new_id = self._progress.add_task(
-                    display, total=100, completed=100
+                self._progress.update(
+                    new_id,
+                    description=display,
+                    total=None,
+                    completed=0,
+                    visible=True,
+                    paused=False,
                 )
-                self._progress.update(new_id, completed=100)
+                self._reset_lane_row(new_id)
             else:
-                new_id = self._progress.add_task(
-                    display, total=100, completed=completed
+                self._progress.update(
+                    new_id,
+                    description=display,
+                    total=100,
+                    completed=completed,
+                    visible=True,
+                    paused=False,
                 )
-                if state == "paused":
-                    self._progress.update(new_id, paused=True)
             self._tasks[task_id] = new_id
-            self._scopes.restore_file(self._progress, task_id, new_id)
+            self._scopes.restore_file(
+                self._progress, task_id, new_id
+            )
             self._task_states[task_id] = state
             self._task_titles[task_id] = title
             self._task_progress[task_id] = completed
@@ -962,8 +1202,21 @@ class RichReporter(IProgressReporter):
                 self._console.show_cursor(False)
             except Exception:  # noqa: BLE001 - best effort
                 pass
-            self._tick_pause_blink()
+            self._keeper_tick()
             stop_event.wait(0.25)
+
+    def _keeper_tick(self) -> None:
+        """Expire finished rows and re-fit the panel with no event.
+
+        Paused or stalled downloads emit no progress events, so the
+        lazy `_tick` never runs: `done` rows would sit at 100% and a
+        window resize would leave the stale panel height that
+        squeezes the info block down to zero rows.
+        """
+        with self._lock:
+            self._expire_finished(time.monotonic())
+            self._sync_layout()
+        self._tick_pause_blink()
 
     def _tick_pause_blink(self) -> None:
         """Blink the badge and tick the cooldown countdown."""
@@ -997,42 +1250,56 @@ class RichReporter(IProgressReporter):
             self._drop_task(task_id)
             title = fit_display(title, _TITLE_CAP)
             marker, scope = self._scopes.register_file(
-                self._progress, task_id, scope_id
+                self._scope_progress, task_id, scope_id
             )
-            self._trim_tasks(self._max_tasks() - 1)
             display = f"  {title}" if scope else title
-            prog_id = self._progress.add_task(display, total=None)
-            self._progress.update(
-                prog_id,
-                kind="file",
-                marker=marker,
-                scope_id=scope,
-                outcome="done",
-            )
-            if self._paused:
-                self._progress.update(prog_id, paused=True)
-            self._tasks[task_id] = prog_id
-            self._task_states[task_id] = (
-                "paused" if self._paused else "waiting"
-            )
+            lane = self._free_lane()
+            if lane is not None:
+                prog_id = self._lane_rows[lane]
+                self._lane_owner[lane] = task_id
+                self._progress.update(
+                    prog_id,
+                    description=display,
+                    total=None,
+                    completed=0,
+                    visible=True,
+                    kind="file",
+                    marker=marker,
+                    scope_id=scope,
+                    outcome="done",
+                    paused=False,
+                )
+                self._tasks[task_id] = prog_id
+                self._reset_lane_row(prog_id)
+            self._task_states[task_id] = "waiting"
             self._task_titles[task_id] = title
+            self._refresh_overflow()
             self._task_started_at[task_id] = self._clock()
+            _logger.debug(
+                "start_task %r: rows=%d headers=%d states=%s",
+                task_id,
+                len(self._tasks),
+                self._scopes.occupied_rows(),
+                self._row_state_counts(),
+            )
             self._update_progress_title()
 
     def update_task(self, task_id: str, percent: float) -> None:
         self._ensure_started()
         with self._lock:
             self._tick()
-            prog_id = self._tasks.get(task_id)
-            if prog_id is None:
-                return
             percent = min(100.0, max(0.0, percent))
             percent = min(percent, _FILE_PCT_CEIL)
             self._task_progress[task_id] = percent
-            if self._task_states.get(task_id) in (
+            prog_id = self._tasks.get(task_id)
+            if prog_id is None:
+                self._refresh_overflow()
+                return
+            waiting = self._task_states.get(task_id) in (
                 "waiting",
                 "paused",
-            ):
+            )
+            if waiting and percent > 0.0:
                 self._progress.update(
                     prog_id,
                     total=100,
@@ -1040,13 +1307,13 @@ class RichReporter(IProgressReporter):
                     paused=False,
                 )
                 self._task_states[task_id] = "running"
-            else:
+            elif not waiting:
                 self._progress.update(
                     prog_id,
                     completed=percent,
                 )
             self._scopes.update_file_progress(
-                self._progress, task_id, percent
+                self._scope_progress, task_id, percent
             )
             self._update_progress_title()
 
@@ -1056,27 +1323,28 @@ class RichReporter(IProgressReporter):
         self._ensure_started()
         with self._lock:
             self._tick()
-            prog_id = self._tasks.get(task_id)
-            if prog_id is None:
-                return
-            self._task_progress[task_id] = 100.0
-            self._progress.update(
-                prog_id,
-                completed=100,
-                total=100,
-                paused=False,
-                postprocess=False,
-                outcome=outcome,
-            )
-            self._task_states[task_id] = "finished"
-            self._task_outcome[task_id] = outcome
-            self._task_finished_at[task_id] = time.monotonic()
+            prog_id = self._tasks.pop(task_id, None)
             started = self._task_started_at.pop(task_id, None)
+            if prog_id is not None:
+                self._release_lane(task_id)
+                self._progress.update(
+                    prog_id,
+                    completed=100,
+                    total=100,
+                    paused=False,
+                    outcome=outcome,
+                    visible=False,
+                )
+            self._task_states.pop(task_id, None)
+            self._task_titles.pop(task_id, None)
+            self._task_progress.pop(task_id, None)
+            self._task_outcome[task_id] = outcome
+            self._refresh_overflow()
             duration = (
                 self._clock() - started if started is not None else None
             )
             self._scopes.finish_file(
-                self._progress,
+                self._scope_progress,
                 task_id,
                 outcome,
                 duration=duration,
@@ -1091,7 +1359,7 @@ class RichReporter(IProgressReporter):
     ) -> None:
         with self._lock:
             self._scopes.begin(
-                self._progress, scope_id, label, total
+                self._scope_progress, scope_id, label, total
             )
             self._update_progress_title()
 
@@ -1107,7 +1375,7 @@ class RichReporter(IProgressReporter):
     ) -> None:
         with self._lock:
             self._scopes.update(
-                self._progress,
+                self._scope_progress,
                 scope_id,
                 label=label,
                 total=total,
@@ -1126,7 +1394,7 @@ class RichReporter(IProgressReporter):
     ) -> None:
         with self._lock:
             self._scopes.end(
-                self._progress,
+                self._scope_progress,
                 scope_id,
                 failed=failed,
                 phase=phase,
@@ -1136,7 +1404,7 @@ class RichReporter(IProgressReporter):
     def retire_finished(self) -> None:
         """Drop finished scope headers and file rows."""
         with self._lock:
-            self._scopes.retire_finished(self._progress)
+            self._scopes.retire_finished(self._scope_progress)
             for task_id in [
                 tid
                 for tid, state in self._task_states.items()

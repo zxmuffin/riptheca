@@ -417,6 +417,33 @@ def test_overwrite_args_unknown_mode_falls_back_to_continue(mocker):
 
 
 # ----------------------------------------------------------- download path
+def test_progress_row_waits_for_the_download_slot(mocker, tmp_path):
+    reporter = make_reporter(mocker)
+    patch_tmp(mocker, files_content="/path/to/Track.mp3\n")
+    patch_popen(
+        mocker,
+        ["[download] 50.0%\n", "[download] 100.0%\n"],
+        returncode=0,
+    )
+    downloader = YTDLPDownloader(bin_dir=str(tmp_path / "bin"))
+    rows_at_slot: list[int] = []
+
+    def probe(stop_event):
+        rows_at_slot.append(reporter.start_task.call_count)
+
+    mocker.patch.object(
+        downloader._gate, "acquire", side_effect=probe
+    )
+    job = make_audio_job(output_dir=str(tmp_path))
+    result = downloader.download(job, reporter)
+    assert result == "/path/to/Track.mp3"
+    assert rows_at_slot == [0]
+    expected_id = YTDLPDownloader._task_id(job)
+    reporter.start_task.assert_called_once_with(
+        expected_id, job.title
+    )
+
+
 def test_download_success_returns_final_path(mocker, tmp_path):
     reporter = make_reporter(mocker)
     patch_tmp(mocker, files_content="/path/to/Track.mp3\n")

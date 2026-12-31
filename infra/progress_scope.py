@@ -30,7 +30,10 @@ from infra.rich_widgets import (
 
 _HEADER_MIN_ITEMS = 3
 _DEFAULT_ROW_BUDGET = 10
-_MAX_LABEL = 26
+# Safety cap only: the description column ellipsises to its real
+# width (ratio=1, overflow="ellipsis"), so a tight cap just
+# chops readable names.
+_LABEL_CAP = 200
 _FINISHED_PHASES = ("done", "failed", "cancelled")
 
 _ETA_WINDOW = 5
@@ -51,13 +54,15 @@ def _median(values: list[float]) -> float:
 
 
 class TaskMarkerColumn(ProgressColumn):
-    """Task ordinal cell; collapses to zero width when blank."""
+    """Task ordinal cell; fixed width so `[10]` cannot shift rows."""
 
     def __init__(self) -> None:
         super().__init__(
             table_column=Column(
-                min_width=0,
+                min_width=4,
+                max_width=4,
                 no_wrap=True,
+                justify="right",
                 style=theme.PANEL_BG_STYLE,
             )
         )
@@ -74,7 +79,7 @@ class MixedDescriptionColumn(TextColumn):
 
     def render(self, task) -> Text:
         kind = task.fields.get("kind")
-        if kind == "summary":
+        if kind in ("summary", "files-more"):
             return Text(task.description, style=theme.TEXT_DIM_STYLE)
         if kind != "task":
             return super().render(task)
@@ -106,7 +111,11 @@ class MixedBarColumn(StyledBarColumn):
             self.finished_style = old_finished
 
     def render(self, task):
-        if task.fields.get("kind") == "task":
+        if task.fields.get("kind") in (
+            "task",
+            "summary",
+            "files-more",
+        ):
             return self._render_with(
                 task,
                 theme.TASK_BAR_ACTIVE_STYLE,
@@ -121,11 +130,27 @@ class MixedBarColumn(StyledBarColumn):
         return super().render(task)
 
 
+class MixedSpinnerColumn(PausedSpinnerColumn):
+    """Spinner only where a download holds a slot."""
+
+    def render(self, task) -> Text:
+        kind = task.fields.get("kind")
+        if kind in ("summary", "files-more"):
+            return Text(" ", style=theme.PANEL_BG_STYLE)
+        if kind == "task" and not task.fields.get("active"):
+            return Text(" ", style=theme.PANEL_BG_STYLE)
+        return super().render(task)
+
+
 class MixedValueColumn(TaskProgressColumn):
     """`%` for every row; an unknown total shows a placeholder."""
 
     def render(self, task) -> Text:
-        if task.fields.get("kind") in ("task", "summary"):
+        if task.fields.get("kind") in (
+            "task",
+            "summary",
+            "files-more",
+        ):
             if task.total is None:
                 return Text(
                     "…", style=theme.TASK_BAR_ACTIVE_STYLE
@@ -167,6 +192,14 @@ class MixedTimeColumn(StyledTimeRemainingColumn):
             return Text(
                 "-:--:--", style=theme.TASK_FAILED_STYLE
             )
+        if task.fields.get("kind") == "files-more":
+            count = int(task.total or 0)
+            word = "file" if count == 1 else "files"
+            return Text(
+                f"{count} {word}",
+                style=theme.TASK_BAR_ACTIVE_STYLE,
+                no_wrap=True,
+            )
         if task.fields.get("kind") not in ("task", "summary"):
             return super().render(task)
         return self._render_counter(task)
@@ -207,7 +240,7 @@ def build_scoped_columns() -> list[ProgressColumn]:
             ),
         ),
         TextColumn(" │ ", style=theme.SEPARATOR_STYLE),
-        PausedSpinnerColumn(
+        MixedSpinnerColumn(
             spinner_name="line",
             style=theme.SPINNER_STYLE,
             finished_text=" ",
@@ -226,10 +259,22 @@ def build_scoped_columns() -> list[ProgressColumn]:
             ),
         ),
         MixedValueColumn(
-            table_column=Column(style=theme.PANEL_BG_STYLE)
+            table_column=Column(
+                min_width=4,
+                max_width=4,
+                no_wrap=True,
+                justify="right",
+                style=theme.PANEL_BG_STYLE,
+            )
         ),
         MixedTimeColumn(
-            table_column=Column(style=theme.PANEL_BG_STYLE)
+            table_column=Column(
+                min_width=9,
+                max_width=9,
+                no_wrap=True,
+                justify="right",
+                style=theme.PANEL_BG_STYLE,
+            )
         ),
     ]
 
@@ -397,7 +442,7 @@ class ScopeRegistry:
     ) -> None:
         self._clock = clock
         self._concurrency = concurrency or (lambda: 1)
-        self._row_budget = max(2, int(row_budget))
+        self._row_budget = max(1, int(row_budget))
         self._scopes: dict[str, ScopeState] = {}
         self._file_scope: dict[str, str] = {}
         self._file_outcome: dict[str, str] = {}
@@ -409,6 +454,13 @@ class ScopeRegistry:
     ) -> None:
         """Replace the parallelism source used by scope ETA."""
         self._concurrency = provider
+
+    def set_row_budget(self, row_budget: int) -> None:
+        """Adopt the header budget; the header window follows.
+
+        One row is legal: it leaves only the `+ N tasks` summary.
+        """
+        self._row_budget = max(1, int(row_budget))
 
     def task_count(self) -> int:
         return len(self._scopes)
@@ -435,6 +487,10 @@ class ScopeRegistry:
         return self.visible_rows() + (
             1 if self._summary_row_id is not None else 0
         )
+
+    def projected_rows(self, row_budget: int) -> int:
+        """Rows the scope block would take with this budget."""
+        return min(len(self._eligible()), max(1, int(row_budget)))
 
     def hidden_summary(self) -> tuple[int, int, int]:
         """Count, declared items and failures of the hidden tasks."""
@@ -471,14 +527,28 @@ class ScopeRegistry:
             or state.phase == "scanning"
         )
 
+    def _header_cap(self) -> int:
+        """Panel rows the scope block may take, summary included.
+
+        The reporter reserves the file rows first and hands the
+        rest to the scope block, so a task no longer collapses
+        into the summary while rows sit unused.
+        """
+        return max(1, self._row_budget)
+
     def _window(
         self,
     ) -> tuple[list[ScopeState], list[ScopeState]]:
         """Split eligible scopes into visible headers and hidden ones."""
         eligible = self._eligible()
-        if len(eligible) <= self._row_budget:
+        cap = self._header_cap()
+        if cap <= 0:
+            return [], []
+        if len(eligible) <= cap:
             return eligible, []
-        head = self._row_budget - 1
+        head = cap - 1
+        if head <= 0:
+            return [], eligible
         return eligible[:head], eligible[head:]
 
     def state(self, scope_id: str) -> ScopeState | None:
@@ -504,7 +574,7 @@ class ScopeRegistry:
             self._next_ordinal += 1
             state = ScopeState(
                 id=scope_id,
-                label=fit_display(label, _MAX_LABEL),
+                label=fit_display(label, _LABEL_CAP),
                 ordinal=self._next_ordinal,
                 color=theme.TASK_MARKER_STYLES[
                     (self._next_ordinal - 1)
@@ -516,7 +586,7 @@ class ScopeRegistry:
             self._scopes[scope_id] = state
         else:
             if label:
-                state.label = fit_display(label, _MAX_LABEL)
+                state.label = fit_display(label, _LABEL_CAP)
             if total is not None:
                 state.total = total
             state.phase = phase
@@ -537,7 +607,7 @@ class ScopeRegistry:
         if state is None:
             return
         if label:
-            state.label = fit_display(label, _MAX_LABEL)
+            state.label = fit_display(label, _LABEL_CAP)
         if total is not None:
             state.total = total
         if done is not None:
@@ -686,6 +756,10 @@ class ScopeRegistry:
         for state in ordered:
             self._sync(progress, state)
 
+    def refresh_window(self, progress: Progress) -> None:
+        """Re-apply the header window after the budget changed."""
+        self._apply_window(progress)
+
     def set_paused(self, progress: Progress, paused: bool) -> None:
         for state in self._scopes.values():
             if state.row_id is None or not state.header_visible:
@@ -709,7 +783,7 @@ class ScopeRegistry:
         if failed:
             item_word = "item" if failed == 1 else "items"
             label += f" · {failed} failed {item_word}"
-        return fit_display(label, _MAX_LABEL)
+        return fit_display(label, _LABEL_CAP)
 
     def _sync(self, progress: Progress, state: ScopeState) -> None:
         if state.dismissed:
@@ -723,9 +797,11 @@ class ScopeRegistry:
         """Own the row budget: headers, then the summary, then files."""
         visible, hidden = self._window()
         visible_ids = {state.id for state in visible}
+        changed = False
         for state in self._scopes.values():
             if state.header_visible and state.id not in visible_ids:
                 self._drop_header(progress, state)
+                changed = True
         for state in visible:
             if state.row_id is None:
                 state.row_id = progress.add_task(
@@ -740,6 +816,7 @@ class ScopeRegistry:
                     phase=state.phase,
                 )
                 state.header_visible = True
+                changed = True
             else:
                 progress.update(
                     state.row_id,
@@ -751,6 +828,11 @@ class ScopeRegistry:
                     failed=state.failed,
                     phase=state.phase,
                 )
+        if changed and self._summary_row_id is not None:
+            # A header added after the summary would push it up
+            # the list: rebuild it so `+ N tasks` stays last.
+            progress.remove_task(self._summary_row_id)
+            self._summary_row_id = None
         self._update_summary_row(progress, hidden)
 
     def _drop_header(
@@ -761,6 +843,14 @@ class ScopeRegistry:
             progress.remove_task(state.row_id)
             state.row_id = None
         state.header_visible = False
+
+    def _summary_has_total(self, progress: Progress) -> bool:
+        """True while the summary row carries a known aggregate total."""
+        for task in progress.tasks:
+            if task.id == self._summary_row_id:
+                return task.total is not None
+        return False
+
     def _update_summary_row(
         self, progress: Progress, hidden: list[ScopeState]
     ) -> None:
@@ -788,6 +878,14 @@ class ScopeRegistry:
             phase="summary",
         )
         label = self._summary_label(hidden)
+        if self._summary_row_id is not None and (
+            total is None and self._summary_has_total(progress)
+        ):
+            # Progress.update() reads total=None as "leave unchanged",
+            # so a known aggregate cannot be cleared in place: the row
+            # is rebuilt once, when the hidden set loses its totals.
+            progress.remove_task(self._summary_row_id)
+            self._summary_row_id = None
         if self._summary_row_id is None:
             self._summary_row_id = progress.add_task(
                 label, total=total, completed=completed, **fields
